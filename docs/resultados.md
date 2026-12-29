@@ -1,5 +1,35 @@
 # Resultados medidos
 
+## OpenGL 4.6 para todos, 1000 MHz y mucha geometría (29/12/2026)
+
+Módulo 1.0.0. Las medidas de «Mesa nueva» se hicieron en un espacio de montajes aparte, como queda después de reiniciar.
+
+**Zink no es más lento que Panfrost** en lo que se midió. Una corrida por casilla, salvo la primera fila a 600 MHz:
+
+| Cuadros por segundo | Panfrost, 600 MHz | Zink, 600 MHz | Panfrost, 600 a 1000 | Zink, 600 a 1000 |
+| --- | --- | --- | --- | --- |
+| `carga_gl`, un proceso | 29 y 29 | 29 y 27 | 43 | 41 |
+| Chrome, WebGL con 1500 objetos | 23,6 | 33,2 | 30,6 | 39,7 |
+
+A 1000 MHz el firmware confirmó la frecuencia. Doce procesos durante 25 segundos, los 60 dibujos, las atómicas y Blender
+con EEVEE terminaron bien y sin avisos del kernel, con 62 °C de máxima al terminar. Son minutos de prueba, no horas.
+
+### Falla encontrada: dibujar por partes
+
+La misma escena de Chrome perdía el contexto con los dos drivers. `pruebas/geometria_gl.c` lo reproduce sin Chrome: cuando la
+geometría llena la memoria reservada, la GPU dibuja lo que juntó y sigue, y ese paso falla de forma intermitente.
+
+| Límite | Escena | Resultado |
+| --- | --- | --- |
+| 128 MiB, el de Mesa | 5 millones de vértices con 4 muestras, 14 y 31 millones | Contexto perdido en todas las corridas con Panfrost |
+| 12 MiB, para provocarlo | 2,8 millones de vértices | 5 fallas en 10 corridas, con la caché L2 y sin ella |
+| 1 GiB, parche 0026 | Las del primer renglón, con Panfrost y con Zink | Bien, sin un punto distinto |
+
+El kernel registra una lectura en una dirección que no es válida, `0x0000424242424200`. En una de las fallas la GPU tardó en
+soltar el trabajo y el módulo la recuperó con un reinicio, sin cerrar el escritorio.
+**El parche 0026 aleja el límite; no corrige la causa**, que sigue sin encontrarse. Limpiar la caché antes o después de cada
+parte, y cambiar el orden en que se devuelve la memoria, no la evitó.
+
 ## Segundo arranque: escritorio con la GPU y 60 de 60 dibujos (29/12/2026)
 
 Módulo 1.0.0 y Mesa con 25 parches, 600 MHz. Sin fallas en el kernel durante las pruebas.

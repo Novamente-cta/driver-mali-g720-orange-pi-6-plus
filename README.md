@@ -22,9 +22,10 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 
 En la GPU real, **los 60 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenCL calcula bien.
 
-Por ahora hay que pedirlo: OpenGL 4.6 aparece con `MESA_LOADER_DRIVER_OVERRIDE=zink panvk_enable_gs_xfb=true` delante del
-programa, y OpenCL con `RUSTICL_ENABLE=panfrost`. Sin eso, OpenGL sigue siendo el 3.1 de Panfrost.
-OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
+Con el driver nuevo, **todos los programas reciben OpenGL 4.6 y OpenCL sin configurar nada**. OpenGL va por Zink, que lo
+traduce a Vulkan; por eso alcanza con completar el driver de Vulkan. Los servidores gráficos (labwc, Xwayland y Xorg) siguen
+con Panfrost. La elección está en [mesa/drirc/50-mali-g720.conf](mesa/drirc/50-mali-g720.conf), y un programa vuelve a
+Panfrost con `MESA_LOADER_DRIVER_OVERRIDE=panfrost` delante.
 
 La Mali-G720 no tiene hardware para geometría, teselación, planos de recorte, más de una vista por dibujo ni polígonos
 en líneas. El driver los resuelve con sombreadores de cómputo y de fragmentos. Los dibujos que no los usan siguen el
@@ -67,6 +68,7 @@ sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 | `sudo mali-g720 estado` | Driver en uso, frecuencia pedida y real, caídas |
 | `sudo mali-g720 mantener` | Lo sigue usando en los arranques siguientes, mientras funcione |
 | `sudo scripts/mali-g720 actualizar <carpeta>` | Cambia la Mesa a partir del próximo arranque con el driver nuevo |
+| `sudo mali-g720 frecuencia 600 1000` | Rango en MHz con el driver nuevo. Sin números, el del sistema. El arranque original no cambia |
 | `sudo mali-g720 volver` | El próximo arranque es el original |
 | `sudo mali-g720 verificar` | Comprueba con SHA-256 que los archivos originales no cambiaron |
 | `sudo mali-g720 quitar` | Borra el driver nuevo por completo |
@@ -80,6 +82,12 @@ hacerlo. Si el módulo nuevo no carga, o la Mesa nueva no puede abrir la GPU, es
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 
 > No suspendas el equipo con este driver: ese camino todavía no está probado.
+
+### Falla conocida
+
+Un dibujo que llena 1 GiB de geometría obliga a la GPU a dibujar por partes, y eso a veces falla: el programa pierde su
+contexto gráfico. Con los 128 MiB que trae Mesa pasaba en páginas web con mucho 3D. La medida está en
+[docs/resultados.md](docs/resultados.md).
 
 ### Probar Mesa sin instalarla
 
@@ -99,7 +107,8 @@ original, una prueba puede colgar la GPU igual que hoy.
 sudo pruebas/probar.sh carga 60             # estabilidad y memoria
 sudo pruebas/probar.sh rendimiento
 python3 -I pruebas/atomicas.py              # las cuentas compartidas de la GPU
-RUSTICL_ENABLE=panfrost python3 -I pruebas/opencl.py
+python3 -I pruebas/opencl.py
+cc -O2 -o geometria_gl pruebas/geometria_gl.c -lEGL -lGLESv2 -lm && ./geometria_gl 4000 24 2 4
 sudo pruebas/probar.sh reset hard           # provoca un reinicio de la GPU y verifica que vuelva
 ```
 
