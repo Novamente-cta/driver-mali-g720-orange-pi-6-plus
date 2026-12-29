@@ -15,8 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Revisar los scripts
-        run: shellcheck -x scripts/*.sh pruebas/*.sh mesa/*.sh
-      - name: La versión del módulo y la de DKMS coinciden
-        run: |
-          dkms=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' kernel/dkms.conf)
-          grep -F "PANTHOR_SKY1_VERSION" kernel/panthor_sky1.h | grep -F "\"${dkms}\""
+        run: shellcheck -x scripts/mali-g720 scripts/*.sh pruebas/*.sh mesa/*.sh
+      - name: La protección vuelve siempre al driver original
+        run: sudo pruebas/probar_proteccion.sh

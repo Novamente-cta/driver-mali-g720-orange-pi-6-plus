@@ -1,30 +1,27 @@
 # shellcheck shell=bash
-# Constantes y funciones compartidas por los scripts del driver.
+# Constantes y funciones que comparten el comando y el servicio de arranque.
 # shellcheck disable=SC2034 # las usan los scripts que lo incluyen
 
-readonly PAQUETE="mali-g720-orange-pi-6-plus"
-readonly ESTADO="/var/lib/${PAQUETE}"
-readonly BIBLIOTECA="/usr/local/lib/${PAQUETE}"
+readonly NOMBRE="mali-g720"
+readonly BIBLIOTECA="/usr/local/lib/${NOMBRE}"
+readonly ESTADO="/var/lib/${NOMBRE}"
+readonly OPCIONES="${ESTADO}/opciones"
+readonly ENTRADA_GRUB="/boot/grub/custom.cfg"
+readonly MARCA_ARRANQUE="mali_g720=nuevo"
 readonly GPU="/sys/devices/platform/soc@0/15000000.gpu"
-# Paquetes de Mesa que se cambian juntos: mezclar versiones rompe la carga de libgallium.
-readonly PAQUETES_MESA=(libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0
-	mesa-libgallium mesa-vulkan-drivers mesa-opencl-icd)
+readonly SISTEMA="/usr/lib/aarch64-linux-gnu"
+KERNEL=$(uname -r)
+readonly KERNEL
+
+# Bibliotecas de Mesa que se superponen a las del sistema sólo en el arranque nuevo.
+readonly BIBLIOTECAS_MESA=(libEGL_mesa.so.0.0.0 libGLX_mesa.so.0.0.0 libgbm.so.1.0.0
+	gbm/dri_gbm.so libvulkan_panfrost.so libRusticlOpenCL.so.1.0.0)
 
 falla() { echo "ERROR: $*" >&2; exit 1; }
 aviso() { echo "AVISO: $*" >&2; }
 
-exigir_root() {
-	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
-}
-
-exigir_placa() {
-	[[ $(uname -m) == aarch64 ]] || falla "este driver es para ARM64"
-	[[ -d ${GPU} ]] || falla "no se encontró la GPU del CIX Sky1 (15000000.gpu)"
-}
-
-version_modulo() {
-	sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$1/dkms.conf"
-}
+# El arranque actual, ¿es el del driver nuevo?
+arranque_nuevo() { grep -qw "${MARCA_ARRANQUE}" /proc/cmdline; }
 
 # Nodo DRM de la tarjeta que maneja Panthor; falla si la GPU no está.
 nodo_gpu() {

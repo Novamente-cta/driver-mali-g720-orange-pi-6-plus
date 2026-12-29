@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Driver nuevo de la Mali-G720, al lado del original y sin tocarlo.
+#
+#   sudo mali-g720 preparar [--mesa <carpeta>]   compila y deja todo listo, sin activarlo
+#   sudo mali-g720 probar                        lo usa sólo en el próximo arranque
+#   sudo mali-g720 mantener                      lo sigue usando mientras funcione
+#   sudo mali-g720 volver                        el próximo arranque es el original
+#   sudo mali-g720 verificar                     comprueba que lo original no cambió
+#   sudo mali-g720 estado                        qué está en uso, frecuencia y caídas
+#   sudo mali-g720 quitar                        borra el driver nuevo por completo
+set -euo pipefail
+
+AQUI=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=scripts/comun.sh
+source "${AQUI}/comun.sh"
+readonly MANIFIESTO="${ESTADO}/originales.sha256"
+
+uso() { sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+preparado() { [[ -f ${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko && -f ${ENTRADA_GRUB} ]]; }
+propia() { [[ ! -e $1 ]] || grep -q "${NOMBRE}" "$1"; }
+
+# Todo lo que el driver nuevo reemplaza mientras está activo, tal como está en el disco.
+archivos_originales() {
+	modinfo -k "${KERNEL}" -F filename panthor
+	printf '%s\n' "${BIBLIOTECAS_MESA[@]/#/${SISTEMA}/}"
+	compgen -G "${SISTEMA}/libgallium-*.so"
+	printf '%s\n' /boot/grub/grub.cfg /etc/default/grub \
+		"/lib/modules/${KERNEL}/modules.dep" "/lib/modules/${KERNEL}/modules.alias"
+}
+
+verificar() {
+	local raiz resultado=0
+	[[ -s ${MANIFIESTO} ]] || falla "todavía no se preparó nada"
+	# Se mira el disco por debajo de lo superpuesto en el arranque nuevo.
+	raiz=$(mktemp -d)
+	mount --bind / "${raiz}"
+	(cd "${raiz}" && sha256sum --check --quiet "${MANIFIESTO}") || resultado=1
+	umount "${raiz}"
+	rmdir "${raiz}"
+	((resultado == 0)) || falla "algún archivo original cambió desde que se preparó"
+	echo "Lo original está intacto: $(wc -l <"${MANIFIESTO}") archivos iguales byte por byte."
+}
+
+compilar_modulo() {
+	local fuente="${AQUI}/../kernel" trabajo
+	[[ -d ${fuente} ]] || falla "«preparar» se corre desde la carpeta del repositorio"
+	[[ -d /lib/modules/${KERNEL}/build ]] || falla "faltan los encabezados del kernel ${KERNEL}"
+	[[ ${KERNEL} == 6.19.* ]] || falla "el módulo es para Linux 6.19, no para ${KERNEL}"
+	trabajo=$(mktemp -d)
+	cp "${fuente}"/{*.c,*.h,Kbuild,Makefile} "${trabajo}/"
+	make -s -C "${trabajo}" KVER="${KERNEL}" modules
+	install -D -m 0644 "${trabajo}/panthor.ko" "${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko"
+	rm -rf "${trabajo}"
+}
+
+copiar_mesa() {
+	local archivo
+	[[ -f $1/SHA256SUMS ]] || falla "falta SHA256SUMS en $1"
+	(cd "$1" && sha256sum --check --quiet SHA256SUMS) || falla "Mesa no coincide con SHA256SUMS"
+	for archivo in "${BIBLIOTECAS_MESA[@]}"; do
+		[[ -f $1/${archivo} ]] || falla "falta ${archivo} en $1"
+	done
+	rm -rf "${BIBLIOTECA}/mesa"
+	install -d "${BIBLIOTECA}/mesa"
+	cp -r --no-preserve=ownership "$1/." "${BIBLIOTECA}/mesa/"
+}
+
+preparar() {
+	local mesa="" linea entrada
+	if [[ ${1:-} == --mesa ]]; then mesa=${2:?falta la carpeta de Mesa}; fi
+	[[ $(uname -m) == aarch64 && -d ${GPU} ]] || falla "este driver es para la Orange Pi 6 Plus"
+	arranque_nuevo && falla "preparalo desde el arranque original"
+	propia "${ENTRADA_GRUB}" || falla "${ENTRADA_GRUB} ya existe y no es de este driver"
+	read -r linea </proc/cmdline
+	entrada=$(python3 -I "${AQUI}/entrada_grub.py" /boot/grub/grub.cfg "${linea}")
+	grub-script-check <<<"${entrada}"
+
+	install -d -m 0755 "${BIBLIOTECA}" "${ESTADO}"
+	# Rutas relativas: verificar() las busca debajo de otra raíz.
+	archivos_originales | sed 's|^/||' | (cd / && xargs -d '\n' sha256sum) >"${MANIFIESTO}"
+
+	compilar_modulo
+	[[ -z ${mesa} ]] || copiar_mesa "${mesa}"
+	install -m 0644 "${AQUI}"/{comun.sh,entrada_grub.py} "${BIBLIOTECA}/"
+	install -m 0755 "${AQUI}"/{arranque.sh,mali-g720} "${BIBLIOTECA}/"
+	ln -sfn "${BIBLIOTECA}/mali-g720" /usr/local/sbin/mali-g720
+	install -m 0644 "${AQUI}/systemd/mali-g720.service" /etc/systemd/system/
+	systemctl daemon-reload
+	systemctl enable --quiet mali-g720.service
+	echo "${entrada}" >"${ENTRADA_GRUB}"
+
+	verificar
+	echo "Listo y sin activar. Para usarlo una vez: sudo mali-g720 probar"
+}
+
+probar() {
+	preparado || falla "primero corré «preparar»"
+	verificar
+	grub-reboot "${NOMBRE}-nuevo"
+	echo "El próximo arranque usa el driver nuevo, una sola vez. El siguiente vuelve al original."
+}
+
+mantener() {
+	arranque_nuevo || falla "primero hay que arrancar con «probar»"
+	[[ -r /sys/module/panthor/version ]] || falla "está cargado el módulo original"
+	nodo_gpu >/dev/null || falla "la GPU no está disponible"
+	touch "${ESTADO}/mantener"
+	echo "Se sigue usando mientras cada sesión termine bien. Después de un cuelgue vuelve al original."
+}
+
+volver() {
+	rm -f "${ESTADO}/mantener"
+	grub-editenv - unset next_entry
+	echo "El próximo arranque es el original."
+}
+
+quitar() {
+	arranque_nuevo && falla "está en uso: corré «volver», reiniciá y repetí"
+	(verificar) || aviso "se quita igual: este driver no escribe en esos archivos"
+	volver
+	systemctl disable --quiet mali-g720.service
+	propia "${ENTRADA_GRUB}" && rm -f "${ENTRADA_GRUB}"
+	rm -f /etc/systemd/system/mali-g720.service /usr/local/sbin/mali-g720
+	systemctl daemon-reload
+	rm -rf "${BIBLIOTECA}" "${ESTADO}"
+	echo "Quitado."
+}
+
+fila() { printf '%-26s %s\n' "$1" "$2"; }
+mhz() { echo "$(($(<"$1") / 1000000)) MHz"; }
+
+estado() {
+	local devfreq="${GPU}/devfreq/15000000.gpu" registro parametro
+	if [[ -r /sys/module/panthor/version ]]; then
+		fila "Módulo" "nuevo, versión $(</sys/module/panthor/version)"
+	else
+		fila "Módulo" "el original del kernel"
+	fi
+	if findmnt -n "${SISTEMA}/libEGL_mesa.so.0.0.0" >/dev/null; then
+		fila "Mesa" "nueva"
+	else
+		fila "Mesa" "la del sistema, $(dpkg-query -W -f '${Version}' mesa-libgallium)"
+	fi
+	fila "Preparado" "$(preparado && echo sí || echo no)"
+	fila "Próximo arranque" "$(grub-editenv list | grep -q "^next_entry=${NOMBRE}" && echo nuevo || echo original)"
+	fila "Mantener" "$([[ -f ${ESTADO}/mantener ]] && echo sí || echo no)"
+	nodo_gpu >/dev/null || falla "la GPU no está disponible: el driver la retiró"
+	fila "Frecuencia pedida" "$(mhz "${devfreq}/cur_freq")"
+	fila "Rango permitido" "$(mhz "${devfreq}/min_freq") a $(mhz "${devfreq}/max_freq")"
+	[[ ! -f ${AQUI}/../pruebas/nivel_real.py ]] ||
+		fila "Frecuencia real" "$(python3 -I "${AQUI}/../pruebas/nivel_real.py")"
+	for parametro in /sys/module/panthor/parameters/sky1_*; do
+		[[ ! -r ${parametro} ]] || fila "${parametro##*/}" "$(<"${parametro}")"
+	done
+	registro=$(journalctl --dmesg --boot --no-pager)
+	fila "Caídas en este arranque" "$(grep -cE 'panthor.*(request timedout|Soft reset timeout|Failed to boot MCU)' <<<"${registro}" || true)"
+	fila "Recuperaciones" "$(grep -c 'GPU recovered after' <<<"${registro}" || true)"
+}
+
+orden=${1:-}
+shift || true
+case ${orden} in
+preparar | probar | mantener | volver | verificar | estado | quitar)
+	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
+	"${orden}" "$@"
+	;;
+-h | --help) uso ;;
+*) uso >&2; exit 2 ;;
+esac

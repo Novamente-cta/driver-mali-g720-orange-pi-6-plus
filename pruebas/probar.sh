@@ -15,8 +15,8 @@ readonly PROCESOS=12
 readonly DESCANSO_MS=25
 readonly FALLAS='panthor.*(timed ?out|timeout|Failed|unusable|fault|Soft reset)'
 
-exigir_root
-exigir_placa
+[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
+[[ -d ${GPU} ]] || falla "estas pruebas son para la Orange Pi 6 Plus"
 nodo_gpu >/dev/null || falla "la GPU no está disponible"
 
 trabajo=$(mktemp -d)

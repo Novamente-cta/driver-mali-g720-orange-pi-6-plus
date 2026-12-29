@@ -6,7 +6,6 @@
 
 #include <linux/types.h>
 
-/* Keep in sync with PACKAGE_VERSION in dkms.conf */
 #define PANTHOR_SKY1_VERSION		"1.0.0"
 
 struct drm_minor;

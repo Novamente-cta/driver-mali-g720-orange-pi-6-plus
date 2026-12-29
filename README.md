@@ -1,7 +1,7 @@
 # Driver Mali-G720 para Orange Pi 6 Plus
 
 Driver de la GPU Mali-G720 (Immortalis MC10) de la **Orange Pi 6 Plus** (CIX Sky1, CD8180) para Linux.
-Reemplaza al módulo Panthor que trae el kernel, que en esta placa se cuelga y obliga a reiniciar, y actualiza Mesa.
+Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cuelga y obliga a reiniciar, y actualiza Mesa.
 
 > **Estado: en prueba.** El módulo compila sin advertencias. Todavía no tiene horas de uso acumuladas en la placa.
 > Los resultados medidos se publican en [docs/resultados.md](docs/resultados.md).
@@ -40,41 +40,49 @@ El detalle y la evidencia están en [docs/diagnostico.md](docs/diagnostico.md).
 ## Requisitos
 
 - Orange Pi 6 Plus con un kernel **6.19** para Sky1 y sus encabezados. Probado con `6.19.4-sky1-latest.r2`.
-- `dkms` y un compilador de C.
+- Un compilador de C y `make`.
 - Para los paquetes de Mesa, **Ubuntu 26.04** (o Armbian con esa base) ARM64.
 
-## Instalar
+## Usar
+
+El driver nuevo vive al lado del original y **no reemplaza ningún archivo del sistema**. Se elige en cada arranque.
 
 ```bash
 git clone https://github.com/Novamente-cta/driver-mali-g720-orange-pi-6-plus.git
 cd driver-mali-g720-orange-pi-6-plus
-sudo scripts/instalar.sh
-sudo reboot
+sudo scripts/mali-g720 preparar    # compila y deja todo listo, sin activarlo
+sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 ```
 
-Para instalar también Mesa, bajá los paquetes de la [última versión](../../releases/latest) a una carpeta y pasala:
+| Orden | Qué hace |
+| --- | --- |
+| `sudo mali-g720 estado` | Driver en uso, frecuencia pedida y real, caídas |
+| `sudo mali-g720 mantener` | Lo sigue usando en los arranques siguientes, mientras funcione |
+| `sudo mali-g720 volver` | El próximo arranque es el original |
+| `sudo mali-g720 verificar` | Comprueba con SHA-256 que los archivos originales no cambiaron |
+| `sudo mali-g720 quitar` | Borra el driver nuevo por completo |
 
-```bash
-sudo scripts/instalar.sh --mesa ./paquetes
-```
+### Si algo sale mal
 
-El módulo original no se borra. Si dos arranques seguidos no llegan a confirmarse, el tercero vuelve solo al original.
+**Reiniciá, aunque sea con el botón: vuelve el driver original.** El arranque nuevo se arma de a uno por vez, y sólo un
+apagado ordenado con la GPU sana puede armar el siguiente. Un cuelgue, un corte de luz o una pantalla negra no llegan a
+hacerlo. Si el módulo nuevo no carga, ese mismo arranque sigue con el original.
+
+El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 
 > No suspendas el equipo con este driver: ese camino todavía no está probado.
 
-## Usar
+### Probar la GPU
 
 ```bash
-sudo scripts/estado.sh                      # driver en uso, frecuencia pedida y real, caídas
 sudo pruebas/probar.sh carga 60             # estabilidad y memoria
 sudo pruebas/probar.sh rendimiento
 sudo pruebas/probar.sh reset hard           # provoca un reinicio de la GPU y verifica que vuelva
-sudo scripts/desinstalar.sh                 # vuelve al driver y a la versión de Mesa de antes
 ```
 
 ### Opciones del módulo
 
-Se ponen en `/etc/modprobe.d/panthor.conf`, por ejemplo `options panthor sky1_l2_cache=0`.
+Se escriben en una línea en `/var/lib/mali-g720/opciones`, por ejemplo `sky1_l2_cache=0`.
 
 | Opción | Valor inicial | Para qué |
 | --- | --- | --- |

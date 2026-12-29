@@ -18,7 +18,10 @@ Commits: desde el inicio del repositorio.
 
 ## Lo que se eligió
 
-- **Módulo DKMS y no un kernel propio**: se instala y se saca sin tocar el arranque, y el original queda en su lugar.
+- **Módulo aparte y no un kernel propio**: el original queda en su lugar.
+- **Arranque de un solo uso y no DKMS** (la primera versión usaba DKMS y paquetes `.deb`): DKMS y `apt` cambian el
+  sistema, y volver exige que algo funcione después de la falla. Con `next_entry` de GRUB volver es lo que pasa si nadie
+  hace nada, también tras un corte de luz.
 - **GPU siempre encendida**: evita la errata TITANHW-2922 al suspender. Cuesta algo de consumo en reposo.
 - **La línea de reset es el segundo intento**, no el primero: el reinicio normal conserva más estado y es más rápido.
 

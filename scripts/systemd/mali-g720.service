@@ -1,0 +1,20 @@
+[Unit]
+Description=Driver nuevo de la Mali-G720
+ConditionKernelCommandLine=mali_g720=nuevo
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-udev-trigger.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/mali-g720/arranque.sh activar
+# Sólo corre en un apagado ordenado. Si la placa se congela o se corta la luz, el
+# próximo arranque queda sin armar y vuelve al driver original.
+ExecStop=/usr/local/lib/mali-g720/arranque.sh apagar
+TimeoutStartSec=30
+TimeoutStopSec=15
+
+[Install]
+WantedBy=sysinit.target
