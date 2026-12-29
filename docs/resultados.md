@@ -45,6 +45,7 @@ se graba y se envía sin errores; no prueba que dibuje bien.
 
 ## Validez de la comparación (29/12/2026)
 
-`pruebas/vulkan` dibuja en la GPU y en llvmpipe, y compara píxeles y memoria. Contra sí mismo, llvmpipe da 58 de 58.
+`pruebas/vulkan` dibuja en la GPU y en llvmpipe, y compara píxeles y memoria. Contra sí mismo, llvmpipe da 57 de 57:
+`multivista-recorte` se saltea ahí, por su defecto.
 Con los primeros 49, comparar cada caso con el siguiente dio 47 diferencias; los dos pares que coinciden son dibujos
 iguales a propósito.

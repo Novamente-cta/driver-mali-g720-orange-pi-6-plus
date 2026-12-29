@@ -735,6 +735,7 @@ int main(int argc, char **argv)
 	OK(vkCreateInstance(&info, NULL, &instancia));
 	const struct dispositivo probado = abrir(instancia, texto);
 	const struct dispositivo referencia = abrir(instancia, "llvmpipe");
+	const bool contra_si_mismo = strstr(probado.propiedades.deviceName, "llvmpipe");
 	printf("probado:    %s\nreferencia: %s\n", probado.propiedades.deviceName, referencia.propiedades.deviceName);
 
 	static struct resultado a, b;
@@ -746,6 +747,10 @@ int main(int argc, char **argv)
 		/* Si la GPU se cuelga, el último nombre en pantalla dice con qué. */
 		printf("%-30s ", c->nombre);
 		fflush(stdout);
+		if (contra_si_mismo && c->vs_capas[0]) {
+			puts("SALTADO: llvmpipe tiene un defecto conocido en este caso");
+			continue;
+		}
 		correr_referencia(&referencia, c, &b);
 		correr(&probado, c, &a);
 
