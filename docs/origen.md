@@ -67,6 +67,7 @@ Rama de desarrollo de [Mesa](https://mesa3d.org) en el commit `44a9ebbe9aa` (MIT
 | 0017: recorte y 16 vistas | Propio |
 | 0018: tamaños en 64 bits y dibujos que no entran | Propio |
 | 0019: modos de polígono, escrituras desde vértices y alfa a uno | Propio |
+| 0020 y 0021: correcciones de la segunda revisión, casi todas de multivista | Propios |
 
 Tres comportamientos del hardware que usan los parches propios los midió [zenithblue-oss](https://github.com/zenithblue-oss/panvk-kbase-android) en
 una Mali-G615: un varying que nadie escribe se lee como cero, la capa y la vista comparten byte, y el umbral de descarte.

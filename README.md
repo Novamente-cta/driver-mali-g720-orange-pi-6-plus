@@ -11,7 +11,7 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | Parte | Versión | Qué da |
 | --- | --- | --- |
 | Módulo del kernel `panthor` | 1.0.0, para Linux 6.19 | Estabilidad, recuperación sin reiniciar, frecuencia real |
-| Mesa | Desarrollo de la 27.0, con [19 parches](mesa/parches) | OpenGL, Vulkan y OpenCL |
+| Mesa | Desarrollo de la 27.0, con [21 parches](mesa/parches) | OpenGL, Vulkan y OpenCL |
 
 | API | Arm declara para esta GPU | Mesa 26.2 de Ubuntu | Este driver |
 | --- | --- | --- | --- |
@@ -82,7 +82,7 @@ Cambia variables de un solo programa. El sistema queda igual y no hace falta rei
 
 ```bash
 pruebas/sin_instalar.sh <carpeta de Mesa> vulkaninfo --summary
-pruebas/sin_instalar.sh <carpeta de Mesa> ./comparar    # 49 dibujos, contra el Vulkan por CPU
+pruebas/sin_instalar.sh <carpeta de Mesa> ./comparar    # 58 dibujos, contra el Vulkan por CPU
 ```
 
 `comparar` se compila con `pruebas/vulkan/armar.sh comparar`. Usa el módulo del kernel que esté cargado: con el

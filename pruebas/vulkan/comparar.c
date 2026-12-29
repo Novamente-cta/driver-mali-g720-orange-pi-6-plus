@@ -18,6 +18,7 @@
 
 enum {
 	LADO = 128,
+	CAPAS = 2,
 	VISTAS = 16,
 	VERTICES = 48,
 	BYTES_BUFER = 1 << 20,
@@ -31,7 +32,8 @@ enum {
 	EN_CONTEO = 310 << 10,
 	EN_CONDICION = 311 << 10,
 	EN_IMAGEN = 512 << 10,
-	BYTES_IMAGEN = LADO * LADO * 4,
+	FILAS = LADO * CAPAS,
+	BYTES_IMAGEN = LADO * FILAS * 4,
 	REINICIO = 0xffff,
 };
 
@@ -54,7 +56,7 @@ struct caso {
 	enum modo_dibujo dibujo;
 	VkPolygonMode poligono;
 	VkCullModeFlags descarte;
-	bool tira, puntos, captura, alfa_a_uno, sin_enlazar, invertida;
+	bool tira, puntos, captura, alfa_a_uno, sin_enlazar, invertida, multivista, sesgo;
 	bool compara_datos;
 	/* 0: sin condición. Si no, el valor de la condición más uno. */
 	int condicion;
@@ -109,6 +111,15 @@ static const struct caso CASOS[] = {
 	{"escribe-vertice", "vs_escribe", .fs = "fs", .compara_datos = true},
 	{"escribe-teselado", "vs", "tcs", "tes_escribe", .fs = "fs", .compara_datos = true},
 	{"escribe-geometria", "vs", .gs = "gs_escribe", .fs = "fs", .compara_datos = true},
+	{"vistas-lejos-con-sesgo", "vs_vista_lejos", .fs = "fs_vista", .sesgo = true},
+	{"recorte-en-la-arista", "vs_arista", .fs = "fs"},
+	{"precision-media", "vs_media", .fs = "fs_media"},
+	{"precision-media-lineas", "vs_media", .fs = "fs_media", .poligono = VK_POLYGON_MODE_LINE},
+	{"precision-media-escribe", "vs_media_escribe", .fs = "fs_media", .compara_datos = true},
+	{"multivista", "vs_multivista", .fs = "fs", .multivista = true},
+	{"multivista-recorte", "vs_multivista_recorte", .fs = "fs_recorte", .multivista = true},
+	{"multivista-vistas", "vs_multivista_vista", .fs = "fs_vista", .multivista = true},
+	{"multivista-escribe", "vs_multivista_escribe", .fs = "fs", .multivista = true, .compara_datos = true},
 	{"alfa-a-uno", "vs", .fs = "fs", .alfa_a_uno = true},
 	{"condicion-verdadera", "vs", "tcs", "tes", "gs", "fs", .condicion = 2},
 	{"condicion-falsa", "vs", "tcs", "tes", "gs", "fs", .condicion = 1},
@@ -182,7 +193,8 @@ static void crear_logico(struct dispositivo *d)
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, &partes};
 	VkPhysicalDeviceVulkan13Features v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &captura};
 	VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-	VkPhysicalDeviceFeatures2 funciones = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
+	VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
+	VkPhysicalDeviceFeatures2 funciones = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
 	vkGetPhysicalDeviceFeatures2(d->fisico, &funciones);
 
 	const struct {
@@ -192,6 +204,7 @@ static void crear_logico(struct dispositivo *d)
 		{"tessellationShader", funciones.features.tessellationShader},
 		{"geometryShader", funciones.features.geometryShader},
 		{"transformFeedback", captura.transformFeedback},
+		{"multiview", v11.multiview},
 		{"shaderClipDistance", funciones.features.shaderClipDistance},
 		{"shaderCullDistance", funciones.features.shaderCullDistance},
 		{"multiViewport", funciones.features.multiViewport},
@@ -267,7 +280,7 @@ static void crear_imagen(struct dispositivo *d)
 		.format = VK_FORMAT_R8G8B8A8_UNORM,
 		.extent = {LADO, LADO, 1},
 		.mipLevels = 1,
-		.arrayLayers = 1,
+		.arrayLayers = CAPAS,
 		.samples = VK_SAMPLE_COUNT_1_BIT,
 		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
 	};
@@ -284,9 +297,9 @@ static void crear_imagen(struct dispositivo *d)
 	const VkImageViewCreateInfo vista = {
 		VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
 		.image = d->imagen,
-		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
 		.format = info.format,
-		.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, CAPAS},
 	};
 	OK(vkCreateImageView(d->logico, &vista, NULL, &d->vista));
 }
@@ -342,7 +355,7 @@ static VkShaderModule crear_modulo(const struct dispositivo *d, const char *nomb
 /* Con vistas, cada una es un cuadro de la grilla de 4 x 4 con un recorte más chico. */
 static uint32_t armar_vistas(const struct caso *c, VkViewport *vistas, VkRect2D *recortes)
 {
-	const bool varias = (c->gs && !strcmp(c->gs, "gs_vista")) || !strcmp(c->vs, "vs_vista");
+	const bool varias = !strcmp(c->fs, "fs_vista");
 	if (!varias) {
 		vistas[0] = (VkViewport){0, 0, LADO, LADO, 0, 1};
 		if (c->invertida)
@@ -353,7 +366,8 @@ static uint32_t armar_vistas(const struct caso *c, VkViewport *vistas, VkRect2D 
 	const int cuadro = LADO / 4;
 	for (int i = 0; i < VISTAS; i++) {
 		const int x = i % 4 * cuadro, y = i / 4 * cuadro;
-		vistas[i] = (VkViewport){x - cuadro / 2, y - cuadro / 2, 2 * cuadro, 2 * cuadro, 0, 1.0f - i / 32.0f};
+		vistas[i] = (VkViewport){x - cuadro / 2, y - cuadro / 2, 2 * cuadro, 2 * cuadro, 0,
+					 c->sesgo ? 1.0f : 1.0f - i / 32.0f};
 		recortes[i] = (VkRect2D){{x + 1, y + 2}, {cuadro - 3, cuadro - 5}};
 	}
 	return VISTAS;
@@ -392,7 +406,8 @@ static VkPipeline crear_tuberia(const struct dispositivo *d, const struct caso *
 							 cantidad_vistas, vistas, cantidad_vistas, recortes};
 	const VkPipelineRasterizationStateCreateInfo rasterizado = {
 		VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = c->poligono,
-		.cullMode = c->descarte, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f};
+		.cullMode = c->descarte, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+		.depthBiasEnable = c->sesgo, .depthBiasConstantFactor = 4096.0f};
 	const VkPipelineMultisampleStateCreateInfo muestras = {
 		VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
 		.alphaToOneEnable = c->alfa_a_uno};
@@ -408,6 +423,7 @@ static VkPipeline crear_tuberia(const struct dispositivo *d, const struct caso *
 							    .attachmentCount = 1, .pAttachments = &destino};
 	const VkFormat formato = VK_FORMAT_R8G8B8A8_UNORM;
 	const VkPipelineRenderingCreateInfo dibujo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+						      .viewMask = c->multivista ? (1u << CAPAS) - 1 : 0,
 						      .colorAttachmentCount = 1, .pColorAttachmentFormats = &formato};
 	const VkGraphicsPipelineCreateInfo entera = {
 		VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -518,7 +534,7 @@ static void barrera_imagen(const struct dispositivo *d, VkCommandBuffer o, VkIma
 		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.image = d->imagen,
-		.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, CAPAS},
 	};
 	vkCmdPipelineBarrier(o, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
 			     1, &barrera);
@@ -540,7 +556,8 @@ static void grabar(const struct dispositivo *d, const struct caso *c, VkPipeline
 		.clearValue.color.float32 = {0, 0, 0, 0},
 	};
 	const VkRenderingInfo dibujo = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {LADO, LADO}},
-					.layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color};
+					.layerCount = CAPAS, .viewMask = c->multivista ? (1u << CAPAS) - 1 : 0,
+					.colorAttachmentCount = 1, .pColorAttachments = &color};
 	const VkConditionalRenderingBeginInfoEXT condicion = {VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 							      .buffer = d->bufer, .offset = EN_CONDICION};
 	const VkDeviceSize lugar = EN_CAPTURA, bytes = BYTES_CAPTURA;
@@ -563,7 +580,7 @@ static void grabar(const struct dispositivo *d, const struct caso *c, VkPipeline
 	vkCmdEndRendering(o);
 
 	barrera_imagen(d, o, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	const VkBufferImageCopy copia = {.bufferOffset = EN_IMAGEN, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+	const VkBufferImageCopy copia = {.bufferOffset = EN_IMAGEN, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, CAPAS},
 					 .imageExtent = {LADO, LADO, 1}};
 	vkCmdCopyImageToBuffer(o, d->imagen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->bufer, 1, &copia);
 	const VkMemoryBarrier para_leer = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -603,13 +620,13 @@ static void correr(const struct dispositivo *d, const struct caso *c, struct res
 static int sin_pareja(const uint8_t *a, const uint8_t *b)
 {
 	int cuenta = 0;
-	for (int y = 0; y < LADO; y++) {
+	for (int y = 0; y < FILAS; y++) {
 		for (int x = 0; x < LADO; x++) {
 			const uint8_t *pixel = a + (y * LADO + x) * 4;
 			bool hay = false;
 			for (int v = 0; v < 9 && !hay; v++) {
 				const int vx = x + v % 3 - 1, vy = y + v / 3 - 1;
-				if (vx < 0 || vy < 0 || vx >= LADO || vy >= LADO)
+				if (vx < 0 || vy < 0 || vx >= LADO || vy >= FILAS)
 					continue;
 				const uint8_t *otro = b + (vy * LADO + vx) * 4;
 				int distancia = 0;
@@ -642,7 +659,7 @@ static bool mismos_datos(const struct resultado *a, const struct resultado *b)
 static int dibujados(const uint8_t *imagen)
 {
 	int cuenta = 0;
-	for (int i = 0; i < LADO * LADO; i++)
+	for (int i = 0; i < LADO * FILAS; i++)
 		cuenta += imagen[i * 4 + 3] != 0;
 	return cuenta;
 }
@@ -656,8 +673,8 @@ static void guardar(const char *caso, const char *quien, const uint8_t *imagen)
 		perror(nombre);
 		return;
 	}
-	fprintf(archivo, "P6 %d %d 255\n", LADO, LADO);
-	for (int i = 0; i < LADO * LADO; i++)
+	fprintf(archivo, "P6 %d %d 255\n", LADO, FILAS);
+	for (int i = 0; i < LADO * FILAS; i++)
 		fwrite(imagen + i * 4, 1, 3, archivo);
 	fclose(archivo);
 }
@@ -673,7 +690,7 @@ static bool elegido(const struct caso *c, char **nombres, int cantidad)
 
 int main(int argc, char **argv)
 {
-	/* La diferencia de borde que se admite, en píxeles de los 16384 de la imagen */
+	/* La diferencia de borde que se admite, en píxeles de los 16384 de cada capa */
 	const int PERMITIDOS = 24;
 	const char *texto = "Mali";
 	int primero = 1;

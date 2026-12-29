@@ -4,6 +4,14 @@ vs_recorte vertice.vert -DRECORTE
 vs_vista vertice.vert -DVISTA
 vs_escribe vertice.vert -DESCRIBE
 vs_captura vertice.vert -DCAPTURA
+vs_vista_lejos vertice.vert -DVISTA -DLEJOS
+vs_media vertice.vert -DMEDIA
+vs_media_escribe vertice.vert -DMEDIA -DESCRIBE
+vs_arista vertice.vert -DRECORTE -DARISTA
+vs_multivista vertice.vert -DMULTIVISTA
+vs_multivista_recorte vertice.vert -DMULTIVISTA -DRECORTE
+vs_multivista_vista vertice.vert -DMULTIVISTA -DVISTA
+vs_multivista_escribe vertice.vert -DMULTIVISTA -DESCRIBE
 tcs control.tesc
 tcs_64 control.tesc -DNIVEL=64.0
 tcs_1 control.tesc -DNIVEL=1.0
@@ -23,4 +31,5 @@ gs_escribe geometria.geom -DESCRIBE
 fs fragmento.frag
 fs_primitiva fragmento.frag -DPRIMITIVA
 fs_vista fragmento.frag -DVISTA
+fs_media fragmento.frag -DMEDIA
 fs_recorte fragmento.frag -DRECORTE

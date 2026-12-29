@@ -1,5 +1,11 @@
 #version 460
+#ifdef MEDIA
+precision highp float;
+precision highp int;
+layout(location = 0) in mediump vec4 color;
+#else
 layout(location = 0) in vec4 color;
+#endif
 #ifndef SIN_IDENTIFICADOR
 layout(location = 1) flat in uint identificador;
 #endif

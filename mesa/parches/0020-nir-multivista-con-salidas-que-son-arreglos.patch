@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:29:35 +0000
+Subject: [PATCH 20/21] nir: multivista con salidas que son arreglos
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+nir_lower_multiview() reemplazaba el destino de cada escritura por el elemento
+de la vista, y perdía el índice de la salida cuando ésta era un arreglo. Pasa
+con gl_ClipDistance. Ahora reemplaza la variable en la raíz del acceso.
+
+---
+ src/compiler/nir/nir_linking_helpers.c |  3 ++-
+ src/compiler/nir/nir_lower_multiview.c | 37 +++++++++++++++-----------
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/src/compiler/nir/nir_linking_helpers.c b/src/compiler/nir/nir_linking_helpers.c
+index e40a2b02..d1ee0c15 100644
+--- a/src/compiler/nir/nir_linking_helpers.c
++++ b/src/compiler/nir/nir_linking_helpers.c
+@@ -1495,7 +1495,8 @@ nir_assign_io_var_locations(nir_shader *shader, nir_variable_mode mode)
+          }
+ 
+          /* compact variables must be arrays of scalars */
+-         assert(!var->data.per_view);
++         assert(!var->data.per_view ||
++                !shader->options->per_view_unique_driver_locations);
+          assert(glsl_type_is_array(type));
+          assert(glsl_type_is_scalar(glsl_get_array_element(type)));
+          unsigned start = 4 * location + var->data.location_frac;
+diff --git a/src/compiler/nir/nir_lower_multiview.c b/src/compiler/nir/nir_lower_multiview.c
+index 661d5c30..78087016 100644
+--- a/src/compiler/nir/nir_lower_multiview.c
++++ b/src/compiler/nir/nir_lower_multiview.c
+@@ -279,6 +279,28 @@ nir_lower_multiview(nir_shader *shader, nir_lower_multiview_options options)
+ 
+    nir_foreach_block(block, entrypoint) {
+       nir_foreach_instr_safe(instr, block) {
++         /* Outputs may be arrays, so replace the variable at the root of each
++          * access instead of the access itself. The element for this view has the
++          * type that the variable used to have.
++          */
++         if (instr->type == nir_instr_type_deref) {
++            nir_deref_instr *deref = nir_instr_as_deref(instr);
++            if (deref->deref_type != nir_deref_type_var)
++               continue;
++
++            struct hash_entry *entry =
++               _mesa_hash_table_search(out_derefs, deref->var);
++            if (entry) {
++               nir_deref_instr *view_deref = entry->data;
++               if (nir_deref_instr_parent(view_deref) == deref)
++                  continue;
++
++               nir_def_rewrite_uses(&deref->def, &view_deref->def);
++               nir_deref_instr_remove_if_unused(deref);
++            }
++            continue;
++         }
++
+          if (instr->type != nir_instr_type_intrinsic)
+             continue;
+ 
+@@ -290,21 +312,6 @@ nir_lower_multiview(nir_shader *shader, nir_lower_multiview_options options)
+             break;
+          }
+ 
+-         case nir_intrinsic_store_deref: {
+-            nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+-            struct hash_entry *entry = _mesa_hash_table_search(out_derefs, var);
+-            if (entry) {
+-               nir_deref_instr *new_deref = entry->data;
+-               nir_deref_instr *old_deref = nir_src_as_deref(intrin->src[0]);
+-
+-               nir_src_rewrite(&intrin->src[0], &new_deref->def);
+-
+-               /* Remove old deref since it has the wrong type. */
+-               nir_deref_instr_remove_if_unused(old_deref);
+-            }
+-            break;
+-         }
+-
+          case nir_intrinsic_load_deref: {
+             nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+             if (var && _mesa_hash_table_search(out_derefs, var)) {
