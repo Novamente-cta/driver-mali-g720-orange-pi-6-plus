@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Mon, 26 Jan 2026 13:28:17 -0800
-Subject: [PATCH 02/23] poly: generalize poly_prefix_sum to arbitrary
+Subject: [PATCH 02/24] poly: generalize poly_prefix_sum to arbitrary
  sub/workgroup sizes
 
 This is not necessarily the most efficient implementation, especially

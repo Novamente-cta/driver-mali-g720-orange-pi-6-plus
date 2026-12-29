@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Mon, 26 Jan 2026 13:17:16 -0800
-Subject: [PATCH 07/23] panvk: initialize XFB query fields
+Subject: [PATCH 07/24] panvk: initialize XFB query fields
 
 We don't support queries yet, but we need to set these to OOB addresses
 because the shader will try to update them unconditionally.

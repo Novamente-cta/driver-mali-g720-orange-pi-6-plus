@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:09:14 +0000
+Subject: [PATCH 24/24] =?UTF-8?q?poly:=20no=20capturar=20v=C3=A9rtices=20q?=
+ =?UTF-8?q?ue=20la=20geometr=C3=ADa=20no=20emiti=C3=B3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+El hardware puede sombrear más vértices que los del dibujo. En esos nadie
+elige el lugar dentro de la tira, y la captura escribía con valores sin
+definir sobre los vértices de otras primitivas.
+---
+ src/poly/nir/poly_nir_lower_gs.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/poly/nir/poly_nir_lower_gs.c b/src/poly/nir/poly_nir_lower_gs.c
+index 06ad3d0e..d4c2dc1a 100644
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -536,6 +536,9 @@ struct lower_gs_rast_state {
+    bool points;
+ 
+    nir_variable *output_strip_length, *output_strip_base, *id_in_strip;
++
++   /* Whether the GS emitted the vertex that is being shaded */
++   nir_variable *emitted;
+ };
+ 
+ static void
+@@ -547,6 +550,9 @@ select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
+    us = nir_iand(b, us,
+                  nir_ieq_imm(b, state->stream, nir_intrinsic_stream_id(intr)));
+ 
++   nir_def *emitted = nir_load_var(b, state->emitted);
++   nir_store_var(b, state->emitted, nir_ior(b, emitted, us), 0x1);
++
+    u_foreach_bit64(slot, b->shader->info.outputs_written) {
+       nir_def *orig = nir_load_var(b, state->outputs[slot].selected_var);
+       nir_def *data = nir_load_var(b, state->outputs[slot].output_var);
+@@ -719,7 +725,9 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+       .output_strip_length = nir_local_variable_create(b->impl, T, NULL),
+       .output_strip_base = nir_local_variable_create(b->impl, T, NULL),
+       .id_in_strip = nir_local_variable_create(b->impl, T, NULL),
++      .emitted = nir_local_variable_create(b->impl, glsl_bool_type(), NULL),
+    };
++   nir_store_var(b, rs.emitted, nir_imm_false(b), 0x1);
+ 
+    raw_vertex_id = nir_udiv_imm(b, raw_vertex_id, stream_multiplier(gs));
+ 
+@@ -801,6 +809,12 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+ 
+       nir_def *n = nir_imm_int(b, n_);
+ 
++      /* Hardware may shade more vertices than the draw has, for example to
++       * complete a group. Nothing selected those, so their place in the strip is
++       * undefined and they would overwrite the vertices of other primitives.
++       */
++      nir_push_if(b, nir_load_var(b, rs.emitted));
++
+       for (unsigned p_ = 0; p_ < n_; ++p_) {
+          nir_def *p = nir_imm_int(b, p_);
+          nir_push_if(b, poly_xfb_vertex_copy_in_strip(b, n, id_in_strip,
+@@ -858,6 +872,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+          }
+          nir_pop_if(b, NULL);
+       }
++
++      nir_pop_if(b, NULL);
+    }
+ 
+    /* Forward each selected output to the rasterizer */

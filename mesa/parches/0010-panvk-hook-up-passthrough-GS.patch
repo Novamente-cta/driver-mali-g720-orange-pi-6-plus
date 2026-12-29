@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Tue, 27 Jan 2026 15:44:42 -0800
-Subject: [PATCH 10/23] panvk: hook up passthrough GS
+Subject: [PATCH 10/24] panvk: hook up passthrough GS
 
 With libpoly XFB is implemented in the GS, so for draws that don't have
 an application GS we need to generate a passthrough GS.
