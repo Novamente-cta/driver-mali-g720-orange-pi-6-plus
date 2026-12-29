@@ -2,8 +2,12 @@
 
 ## Módulo y Mesa nuevos, primer arranque (29/12/2026)
 
-Módulo 1.0.0 y Mesa con 24 parches, GPU fija en 600 MHz. La sesión gráfica arrancó sola y el kernel no registró fallas
-de la GPU, salvo la que provoca a propósito la fila «sin caché».
+Módulo 1.0.0 y Mesa con 24 parches, GPU fija en 600 MHz. El kernel no registró fallas de la GPU, salvo la que provoca a propósito
+la columna sin caché.
+
+**En este arranque el escritorio dibujó con la CPU**, por un error de esta Mesa: libgbm buscaba en una carpeta que no
+existe. El módulo no tuvo que ver, y las medidas de abajo no pasan por el escritorio. Ya está corregido en la compilación;
+falta comprobarlo con un arranque.
 
 | Qué | Con la caché L2 | Con `sky1_l2_cache=0`, como el módulo original |
 | --- | --- | --- |
@@ -20,6 +24,16 @@ el módulo original**, que además corría a 1000 MHz.
 | `pruebas/opencl.py`, con `RUSTICL_ENABLE=panfrost` | OpenCL 3.0; 65536 cuentas y un contador atómico, todo igual que la CPU |
 | `pruebas/probar.sh carga 60`, 12 procesos a la vez | Ninguno falló ni perdió la GPU |
 | Frecuencia real, leída del firmware | 600 MHz, la pedida |
+
+### Blender 5.0.1 con OpenGL 4.6
+
+Blender exige OpenGL 4.3, así que con el 3.1 de Panfrost no abre. Con Zink informa «4.6 (Core Profile)» sobre la Mali-G720.
+Se probó en un compositor aparte e invisible, con la ruta de GBM corregida a mano:
+
+- **Escena con EEVEE**, 960 × 540 y 16 muestras: 6,9 s la primera vez, porque compila los sombreadores, y 2,3 s la segunda.
+  Las dos imágenes son idénticas. Contra la misma escena hecha por la CPU con Cycles, formas, luces y sombras coinciden a
+  simple vista; los reflejos de la esfera no, porque EEVEE no los traza en esa configuración.
+- **La ventana completa**, con la vista 3D en modo de dibujo final: sin defectos visibles y sin avisos del kernel.
 
 **Falta medir:** horas de uso. Un minuto de carga no prueba que se terminaron los cuelgues, que con el original aparecían
 cada varios días. Tampoco se probó la recuperación (`probar.sh reset`), más de 600 MHz ni suspender.
@@ -44,7 +58,7 @@ La segunda corrida terminó sin avisos del kernel. Lo que cambió:
   difiere en 34 de 6336, con 35 niveles de color como mucho.
 
 OpenGL por Zink sobre esta GPU, según `eglinfo`: **4.6 core y compatible, y ES 3.2**. Es lo que anuncia; los 58 casos son
-de Vulkan, y OpenGL 4.6 todavía no tiene pruebas propias en la placa.
+de Vulkan, y OpenGL 4.6 se probó sólo con Blender.
 
 ### Las operaciones atómicas no funcionan con el módulo original
 
