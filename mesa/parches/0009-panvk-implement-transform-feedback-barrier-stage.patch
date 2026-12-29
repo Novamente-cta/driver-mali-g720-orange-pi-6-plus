@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Mon, 4 May 2026 01:08:28 -0700
+Subject: [PATCH 09/16] panvk: implement transform feedback barrier stage
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index d3ea62ec..5daa1522 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -958,7 +958,9 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+     * before advertising GS/XFB unconditionally, to avoid performance
+     * regressions.
+     */
+-   bool may_compute_vs = dev->vk.enabled_features.geometryShader;
++    bool may_compute_vs =
++       dev->vk.enabled_features.geometryShader ||
++       dev->vk.enabled_features.transformFeedback;
+ 
+    switch (subqueue) {
+    case PANVK_SUBQUEUE_VERTEX_TILER:
+@@ -967,7 +969,8 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+              VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+-             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
++             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++             VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+    case PANVK_SUBQUEUE_FRAGMENT:
+       return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+@@ -982,7 +985,8 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+          VK_PIPELINE_STAGE_2_COPY_BIT |
+          VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+          VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+-         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
++         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++         VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+       if (may_compute_vs)
+          stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |

@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:33:20 +0000
+Subject: [PATCH 15/16] =?UTF-8?q?poly,=20libpan:=20teselador=20y=20memoria?=
+ =?UTF-8?q?=20de=20geometr=C3=ADa=20que=20no=20aborta=20la=20GPU?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- El montón de geometría agotado descarta el dibujo o el parche en vez de
+  abortar la GPU, que perdía el contexto entero.
+- Núcleos del teselador, su suma de prefijos y la preparación indirecta.
+- El TCS lee la instancia correcta cuando los vértices llevan relleno.
+
+---
+ src/panfrost/libpan/geometry.cl    | 127 ++++++++++++++++++++++++++++-
+ src/panfrost/libpan/geometry.h     |  19 +++++
+ src/poly/cl/restart.h              |  13 ++-
+ src/poly/cl/tessellator.h          |  11 ++-
+ src/poly/geometry.h                |  75 ++++++++++++++++-
+ src/poly/nir/poly_nir_lower_tess.c |  16 +++-
+ 6 files changed, 252 insertions(+), 9 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 8c906276..ebbcb0ee 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -5,6 +5,7 @@
+ 
+ #include "libpan/geometry.h"
+ #include "poly/cl/restart.h"
++#include "poly/cl/tessellator.h"
+ 
+ #if PAN_ARCH >= 10
+ KERNEL(16)
+@@ -38,11 +39,19 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp /* output */,
+                          uint prim /* Input primitive type, mesa_prim */,
+                          uint is_prefix_summing,
+                          uint max_indices,
+-                         uint shape /* poly_gs_shape */)
++                         uint shape /* poly_gs_shape */,
++                         uint after_tess)
+ {
+    poly_gs_setup_indirect(index_buffer, draw, vp, gp, heap, vs_outputs,
+                           index_size_B, index_buffer_range_el, prim,
+                           is_prefix_summing, max_indices, shape);
++
++   /* Vertices are padded for the attribute fetch of the VS. The TES has none,
++    * and the padding would make it read past the end of the tessellator's index
++    * buffer. The tessellator unrolls instances so the stride doesn't matter.
++    */
++   if (after_tess && vp->grid[0])
++      vp->grid[0] = draw[0];
+ }
+ 
+ KERNEL(256)
+@@ -53,4 +62,120 @@ panlib_prefix_sum_geom(global struct poly_geometry_params *gp)
+                    gp->count_buffer_stride / 4, cl_group_id.x, 256);
+ }
+ 
++KERNEL(1)
++panlib_tess_setup_indirect(global struct poly_tess_params *p,
++                           global struct panlib_tess_grids *grids /* output */,
++                           global struct poly_vertex_params *vp /* output */,
++                           constant uint *draw,
++                           uint64_t index_buffer,
++                           uint32_t index_buffer_range_el,
++                           uint32_t index_size_B /* 0 if no index buffer */,
++                           uint64_t vs_outputs)
++{
++   const uint count = draw[0], instance_count = draw[1], first = draw[2];
++   const uint patches = count / p->input_patch_size;
++   const ulong unrolled = (ulong)patches * instance_count;
++
++   poly_vertex_params_set_draw(vp, count, instance_count);
++   vp->outputs = vs_outputs;
++
++   if (index_size_B) {
++      vp->index_buffer = poly_index_buffer(index_buffer, index_buffer_range_el,
++                                           first, index_size_B,
++                                           nir_load_ro_sink_address_poly());
++      vp->index_buffer_range_el =
++         poly_index_buffer_range_el(index_buffer_range_el, first);
++   }
++
++   /* Everything is a multiple of 4 bytes, keep the vertices aligned to 16 */
++   const ulong vb_size = (ulong)vp->grid[0] * instance_count *
++                         util_bitcount64(vs_outputs) * 16;
++   const ulong tcs_size = unrolled * p->tcs_stride_el * 4;
++   const ulong size = vb_size + tcs_size + unrolled * 8;
++
++   uint offs = POLY_HEAP_ALLOC_FAILED;
++   if (unrolled > 0 && unrolled <= PANLIB_MAX_PATCHES && size < p->heap->size)
++      offs = poly_heap_try_alloc_offs(p->heap, size, 16);
++
++   const bool dropped = offs == POLY_HEAP_ALLOC_FAILED;
++   if (dropped) {
++      p->nr_patches = 0;
++      vp->grid[0] = 0;
++   } else {
++      global uchar *blob = p->heap->base + offs;
++
++      vp->output_buffer = (uintptr_t)blob;
++      p->tcs_buffer = (global float *)(blob + vb_size);
++      p->coord_allocs = (global uint *)(blob + vb_size + tcs_size);
++      p->counts = p->coord_allocs + unrolled;
++      p->patches_per_instance = patches;
++      p->nr_patches = unrolled;
++   }
++
++   grids->vs[0] = vp->grid[0];
++   grids->vs[1] = instance_count;
++   grids->vs[2] = 1;
++
++   grids->tcs[0] = dropped ? 0 : patches;
++   grids->tcs[1] = instance_count;
++   grids->tcs[2] = 1;
++
++   grids->tessellator[0] = p->nr_patches;
++   grids->tessellator[1] = 1;
++   grids->tessellator[2] = 1;
++}
++
++KERNEL(1)
++panlib_tess_isoline(constant struct poly_tess_params *p, uint tess_mode__2)
++{
++   poly_tess_isoline_process(p, cl_global_id.x, tess_mode__2);
++}
++
++KERNEL(1)
++panlib_tess_tri(constant struct poly_tess_params *p, uint tess_mode__2)
++{
++   poly_tess_tri_process(p, cl_global_id.x, tess_mode__2);
++}
++
++KERNEL(1)
++panlib_tess_quad(constant struct poly_tess_params *p, uint tess_mode__2)
++{
++   poly_tess_quad_process(p, cl_global_id.x, tess_mode__2);
++}
++
++KERNEL(256)
++panlib_prefix_sum_tess(global struct poly_tess_params *p)
++{
++   POLY_DECL_PREFIX_SUM_SCRATCH(scratch, 16, 256);
++   poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
++                   cl_group_id.x, 256);
++
++   /* The sum is inclusive, so its last element is the size of the draw. Elect
++    * one invocation to allocate the index buffer.
++    */
++   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
++   if (cl_local_id.x != 0)
++      return;
++
++   uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
++   uint offs = POLY_HEAP_ALLOC_FAILED;
++
++   if (total < p->heap->size / sizeof(uint32_t))
++      offs = poly_heap_try_alloc_offs(p->heap, total * sizeof(uint32_t), 16);
++
++   if (offs == POLY_HEAP_ALLOC_FAILED) {
++      total = 0;
++      offs = 0;
++   }
++
++   p->index_buffer = (global uint32_t *)(p->heap->base + offs);
++
++   global uint32_t *out = p->out_draws;
++   out[0] = total;                   /* index count */
++   out[1] = 1;                       /* instance count */
++   out[2] = offs / sizeof(uint32_t); /* first index */
++   out[3] = 0;                       /* vertex offset */
++   out[4] = 0;                       /* first instance */
++}
++
+ #endif
+diff --git a/src/panfrost/libpan/geometry.h b/src/panfrost/libpan/geometry.h
+index 6ab0b4e3..cbbfbdf6 100644
+--- a/src/panfrost/libpan/geometry.h
++++ b/src/panfrost/libpan/geometry.h
+@@ -12,4 +12,23 @@
+  */
+ #define POLY_SW_VS_INSTANCE_ALIGN 4
+ 
++/* Memory mapped past the end of the heap that catches the writes of a patch
++ * once the heap is exhausted. The largest one is the index buffer of a quad
++ * patch with every tessellation level at 64: 64 * 64 * 2 * 3 indices.
++ */
++#define POLY_HEAP_SINK_SIZE_B (128 * 1024)
++
+ #include "poly/geometry.h"
++#include "poly/tessellator.h"
++
++/* Largest number of patches in a draw: raw vertex IDs of the tessellation
++ * evaluation shader are 32-bit and spaced by patch.
++ */
++#define PANLIB_MAX_PATCHES (0x80000000u / POLY_TES_PATCH_ID_STRIDE * 2)
++
++/* Workgroup counts for a tessellated draw */
++struct panlib_tess_grids {
++   uint32_t vs[3];
++   uint32_t tcs[3];
++   uint32_t tessellator[3];
++};
+diff --git a/src/poly/cl/restart.h b/src/poly/cl/restart.h
+index 6931efac..b439fd94 100644
+--- a/src/poly/cl/restart.h
++++ b/src/poly/cl/restart.h
+@@ -150,7 +150,14 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
+     * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
+     * currently wired up in any driver.
+     */
+-   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size, 16);
++   uint old_heap_bottom_B = poly_heap_try_alloc_offs(heap, alloc_size, 16);
++
++   if (old_heap_bottom_B == POLY_HEAP_ALLOC_FAILED) {
++      for (uint i = 0; i < 5; ++i)
++         out_draw[i] = 0;
++
++      return NULL;
++   }
+ 
+    /* Setup most of the descriptor. Count will be determined after unroll. */
+    uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;
+@@ -196,6 +203,10 @@ poly_unroll_geometry(global uint32_t *out_draw,
+       out_ptr = sub_group_broadcast(out_ptr, 0);
+    }
+ 
++   /* The draw was dropped because the heap is exhausted */
++   if (!out_ptr)
++      return;
++
+    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
+       index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B,
+       nir_load_ro_sink_address_poly()));
+diff --git a/src/poly/cl/tessellator.h b/src/poly/cl/tessellator.h
+index 06d03774..f4aae438 100644
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -144,6 +144,15 @@ poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+       if (patch == 0)
+          offset_el = 0;
+ 
++#ifdef POLY_HEAP_SINK_SIZE_B
++      /* Without an index buffer, or if the prefix sum wrapped, write where it
++       * can't do any harm. The draw never reads the sink.
++       */
++      const uint total_el = p->out_draws[0];
++      if (offset_el > total_el || count > total_el - offset_el)
++         return p->heap->base + p->heap->size;
++#endif
++
+       return &p->index_buffer[offset_el];
+    }
+ 
+@@ -193,7 +202,7 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+    }
+ 
+    uint32_t elsize_B = sizeof(struct poly_tess_point);
+-   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count, 16);
++   uint32_t alloc_B = poly_heap_alloc_patch_offs(p->heap, elsize_B * count, 16);
+    uint32_t alloc_el = alloc_B / elsize_B;
+ 
+    p->coord_allocs[patch] = alloc_el;
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 99631dfc..b7e032b1 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -146,6 +146,57 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
+    return offs;
+ }
+ 
++#define POLY_HEAP_ALLOC_FAILED 0xffffffffu
++
++/*
++ * Allocate from the heap, reporting exhaustion to the caller instead of
++ * aborting.
++ *
++ * Drivers opt in by defining POLY_HEAP_SINK_SIZE_B, promising that much memory
++ * is mapped right after heap->size. Everything the tessellator writes for a
++ * single patch fits in that sink, so an exhausted heap drops geometry but can
++ * neither fault nor abort, either of which would lose the whole context.
++ */
++static inline uint
++poly_heap_try_alloc_offs(global struct poly_heap *heap, uint size_B,
++                         uint align_B)
++{
++#ifdef POLY_HEAP_SINK_SIZE_B
++   if (size_B >= heap->size)
++      return POLY_HEAP_ALLOC_FAILED;
++
++   volatile global atomic_uint *bottom =
++      (volatile global atomic_uint *)(&heap->bottom);
++   const uint reserve_B = size_B + align_B;
++   const uint offs = atomic_fetch_add(bottom, reserve_B);
++
++   if (offs > heap->size || heap->size - offs < reserve_B) {
++      /* Give it back so that failed allocations can't wrap the counter */
++      atomic_fetch_add(bottom, -reserve_B);
++      return POLY_HEAP_ALLOC_FAILED;
++   }
++
++   return align(offs, align_B);
++#else
++   return poly_heap_alloc_offs(heap, size_B, align_B);
++#endif
++}
++
++/* Offset of a per-patch allocation, falling back to the sink */
++static inline uint
++poly_heap_alloc_patch_offs(global struct poly_heap *heap, uint size_B,
++                           uint align_B)
++{
++   uint offs = poly_heap_try_alloc_offs(heap, size_B, align_B);
++
++#ifdef POLY_HEAP_SINK_SIZE_B
++   if (offs == POLY_HEAP_ALLOC_FAILED)
++      offs = heap->size;
++#endif
++
++   return offs;
++}
++
+ static inline global void *
+ poly_heap_alloc(global struct poly_heap *heap, uint size_B, uint align_B)
+ {
+@@ -674,21 +725,39 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+    uint vertex_buffer_size =
+       poly_tcs_in_size(vertex_count, instance_count, vs_outputs);
+ 
++   bool out_of_memory = false;
++
+    if (is_prefix_summing) {
+-      p->count_buffer = poly_heap_alloc(
++      const uint offs = poly_heap_try_alloc_offs(
+          heap, p->input_primitives * p->count_buffer_stride, 16);
++
++      out_of_memory |= offs == POLY_HEAP_ALLOC_FAILED;
++      p->count_buffer = (global uint *)(heap->base + offs);
+    }
+ 
+-   vp->output_buffer = (uintptr_t)poly_heap_alloc(heap, vertex_buffer_size, 16);
++   const uint vb_offs = poly_heap_try_alloc_offs(heap, vertex_buffer_size, 16);
++   out_of_memory |= vb_offs == POLY_HEAP_ALLOC_FAILED;
++   vp->output_buffer = (uintptr_t)(heap->base + vb_offs);
+ 
+    vp->outputs = vs_outputs;
+ 
+    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+       const uint32_t index_offset =
+-         poly_heap_alloc_offs(heap, p->draw.index_count * 4, 16);
++         poly_heap_try_alloc_offs(heap, p->draw.index_count * 4, 16);
++      out_of_memory |= index_offset == POLY_HEAP_ALLOC_FAILED;
+       p->draw.first_index = index_offset / 4;
+       p->output_index_buffer = (global uint *)(heap->base + index_offset);
+    }
++
++   /* Drop the draw if it doesn't fit */
++   if (out_of_memory) {
++      vp->grid[0] = 0;
++      p->grid[0] = 0;
++      p->input_primitives = 0;
++      p->draw.index_count = 0;
++      p->draw.instance_count = 0;
++      p->draw.first_index = 0;
++   }
+ }
+ 
+ 
+diff --git a/src/poly/nir/poly_nir_lower_tess.c b/src/poly/nir/poly_nir_lower_tess.c
+index fa49e7d7..0c819cc1 100644
+--- a/src/poly/nir/poly_nir_lower_tess.c
++++ b/src/poly/nir/poly_nir_lower_tess.c
+@@ -82,10 +82,20 @@ lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
+ static nir_def *
+ tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
+ {
+-   nir_def *base = nir_imul(
+-      b, tcs_unrolled_id(b),
++   nir_def *wg_id = nir_load_workgroup_id(b);
++
++   /* The software VS writes instances poly_input_vertices() apart. That's more
++    * than patches * patch size if the vertex count is padded or isn't a
++    * multiple of the patch size.
++    */
++   nir_def *instance_base =
++      nir_imul(b, nir_channel(b, wg_id, 1),
++               poly_input_vertices(b, nir_load_vertex_param_buffer_poly(b)));
++   nir_def *patch_base = nir_imul(
++      b, nir_channel(b, wg_id, 0),
+       poly_tcs_patch_vertices_in(b, nir_load_tess_param_buffer_poly(b)));
+-   nir_def *vertex = nir_iadd(b, base, intr->src[0].ssa);
++   nir_def *vertex = nir_iadd(b, nir_iadd(b, instance_base, patch_base),
++                              intr->src[0].ssa);
+ 
+    return poly_load_per_vertex_input(b, intr, vertex);
+ }

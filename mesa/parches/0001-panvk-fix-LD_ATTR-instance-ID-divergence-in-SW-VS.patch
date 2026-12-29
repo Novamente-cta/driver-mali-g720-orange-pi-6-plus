@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Fri, 13 Nov 2026 15:52:07 -0800
+Subject: [PATCH 01/16] panvk: fix LD_ATTR instance ID divergence in SW VS
+
+Fixes dEQP-VK.geometry.instanced.draw_8_instances_1_geometry_invocations
+and dEQP-VK.geometry.instanced.draw_8_instances_2_geometry_invocations
+on G610. The issue was that the LD_ATTR instruction requires the
+instance ID src to be "quad-uniform" (a weird term to apply in a VS, but
+it means that the 16-thread warp is divided into 4 groups of 4 threads
+and the instance ID must be uniform across each of these groups). This
+requirement was satisfied for HW VS because the hardware is padding the
+vertex count of VS dispatches out to a multiple of 4 before instancing,
+but was not satisfied for SW VS.
+
+There are a few ways to fix this, but the simplest is to pad SW VS
+dispatches out to a multiple of four in a similar way to what the
+hardware is doing for HW VS. This is also likely more performant than
+alternatives like lowering LD_ATTR to a per-thread if ladder.
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+---
+ src/asahi/libagx/tessellation.cl              |  2 +-
+ src/asahi/vulkan/hk_cmd_draw.c                |  2 +-
+ src/gallium/drivers/asahi/agx_state.c         |  4 ++--
+ src/kosmickrisp/libkk/kk_tessellation.cl      |  2 +-
+ src/kosmickrisp/vulkan/kk_cmd_draw.c          |  2 +-
+ src/panfrost/libpan/draw_helper.cl            |  2 +-
+ src/panfrost/libpan/geometry.cl               |  2 +-
+ src/panfrost/libpan/geometry.h                | 15 ++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  3 ++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |  5 +++--
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  |  3 ++-
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  2 +-
+ src/panfrost/vulkan/panvk_shader.h            |  1 +
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  3 ++-
+ src/panfrost/vulkan/panvk_vX_device.c         |  2 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         |  4 +++-
+ src/poly/geometry.h                           | 20 +++++++++++++++----
+ 17 files changed, 54 insertions(+), 20 deletions(-)
+ create mode 100644 src/panfrost/libpan/geometry.h
+
+diff --git a/src/asahi/libagx/tessellation.cl b/src/asahi/libagx/tessellation.cl
+index 512d786e..e563fed0 100644
+--- a/src/asahi/libagx/tessellation.cl
++++ b/src/asahi/libagx/tessellation.cl
+@@ -40,7 +40,7 @@ libagx_tess_setup_indirect(
+    alloc += unrolled_patches * sizeof(uint32_t);
+ 
+    uint vb_offs = alloc;
+-   uint vb_size = poly_tcs_in_size(count * instance_count, vertex_outputs);
++   uint vb_size = poly_tcs_in_size(count, instance_count, vertex_outputs);
+    alloc += vb_size;
+ 
+    /* Allocate all patch calculations in one go */
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index 237f26dd..c4c11ffb 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -1090,7 +1090,7 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+       if (!indirect) {
+          uint32_t verts = draw.b.count[0], instances = draw.b.count[1];
+          unsigned vb_size =
+-            poly_tcs_in_size(verts * instances, vs->b.info.outputs);
++            poly_tcs_in_size(verts, instances, vs->b.info.outputs);
+ 
+          /* Allocate if there are any outputs, or use the null sink to trap
+           * reads if there aren't. Those reads are undefined but should not
+diff --git a/src/gallium/drivers/asahi/agx_state.c b/src/gallium/drivers/asahi/agx_state.c
+index fdeb49d7..4576e0bd 100644
+--- a/src/gallium/drivers/asahi/agx_state.c
++++ b/src/gallium/drivers/asahi/agx_state.c
+@@ -3995,7 +3995,7 @@ agx_batch_geometry_params(struct agx_batch *batch, uint64_t input_index_buffer,
+                                     gsi->max_indices, draw->count,
+                                     info->instance_count);
+ 
+-      unsigned vb_size = poly_tcs_in_size(draw->count * info->instance_count,
++      unsigned vb_size = poly_tcs_in_size(draw->count, info->instance_count,
+                                           batch->uniforms.vertex_outputs);
+       unsigned size = params.input_primitives * params.count_buffer_stride;
+ 
+@@ -4620,7 +4620,7 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
+       params.out_draws = blob.gpu + draw_offs;
+       params.counts = blob.gpu + count_offs;
+ 
+-      unsigned vb_size = poly_tcs_in_size(draws->count * info->instance_count,
++      unsigned vb_size = poly_tcs_in_size(draws->count, info->instance_count,
+                                           batch->uniforms.vertex_outputs);
+       vp.output_buffer = agx_pool_alloc_aligned(&batch->pool, vb_size, 4).gpu;
+ 
+diff --git a/src/kosmickrisp/libkk/kk_tessellation.cl b/src/kosmickrisp/libkk/kk_tessellation.cl
+index c4a9cae2..a3c408ff 100644
+--- a/src/kosmickrisp/libkk/kk_tessellation.cl
++++ b/src/kosmickrisp/libkk/kk_tessellation.cl
+@@ -41,7 +41,7 @@ libkk_tess_setup_indirect(
+    alloc += unrolled_patches * sizeof(uint32_t);
+ 
+    uint vb_offs = alloc;
+-   uint vb_size = poly_tcs_in_size(count * instance_count, vertex_outputs);
++   uint vb_size = poly_tcs_in_size(count, instance_count, vertex_outputs);
+    alloc += vb_size;
+ 
+    /* Allocate all patch calculations in one go */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 011ce25c..2805c80f 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1230,7 +1230,7 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
+    if (!indirect) {
+       uint32_t verts = data->grid.size.x, instances = data->grid.size.y;
+       unsigned vb_size =
+-         poly_tcs_in_size(verts * instances, vs->info.outputs_written);
++         poly_tcs_in_size(verts, instances, vs->info.outputs_written);
+ 
+       /* Allocate if there are any outputs, or use the null sink to trap
+        * reads if there aren't. Those reads are undefined but should not
+diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
+index 0c185969..c2351129 100644
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -8,9 +8,9 @@
+ #include "compiler/shader_enums.h"
+ #include "genxml/gen_macros.h"
+ #include "lib/pan_encoder.h"
++#include "libpan/geometry.h"
+ #include "poly/cl/restart.h"
+ #include "draw_helper.h"
+-#include "poly/geometry.h"
+ 
+ #if PAN_ARCH >= 10
+ 
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 1224adc5..10bdc426 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -3,8 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "libpan/geometry.h"
+ #include "poly/cl/restart.h"
+-#include "poly/geometry.h"
+ 
+ #if PAN_ARCH >= 10
+ KERNEL(16)
+diff --git a/src/panfrost/libpan/geometry.h b/src/panfrost/libpan/geometry.h
+new file mode 100644
+index 00000000..6ab0b4e3
+--- /dev/null
++++ b/src/panfrost/libpan/geometry.h
+@@ -0,0 +1,15 @@
++/*
++ * Copyright 2026 Collabora Ltd.
++ * SPDX-License-Identifier: MIT
++ */
++
++#pragma once
++
++/* The LD_ATTR instruction requires the instance ID to be uniform across
++ * groups of 4 invocations. The HW VS satisfies this by padding the vertex
++ * count out to the next multiple of 4, so we are doing the same thing with
++ * the SW VS.
++ */
++#define POLY_SW_VS_INSTANCE_ALIGN 4
++
++#include "poly/geometry.h"
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 74480a69..48143236 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -36,8 +36,9 @@
+ #include "pan_props.h"
+ #include "pan_samples.h"
+ 
++#include "libpan/geometry.h"
++
+ #include "util/bitscan.h"
+-#include "poly/geometry.h"
+ #include "vk_descriptor_update_template.h"
+ #include "vk_format.h"
+ #include "vk_synchronization.h"
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 823b37dd..de354c3d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -45,13 +45,14 @@
+ #include "pan_samples.h"
+ #include "pan_shader.h"
+ 
++#include "libpan/geometry.h"
++
+ #include "util/bitscan.h"
+ #include "vk_android.h"
+ #include "vk_format.h"
+ #include "vk_meta.h"
+ #include "vk_pipeline_layout.h"
+ #include "vk_render_pass.h"
+-#include "poly/geometry.h"
+ 
+ static bool
+ render_needs_zs_crc_ext(struct panvk_cmd_buffer *cmdbuf)
+@@ -786,7 +787,7 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+       poly_vertex_params_set_draw(vp, draw->vertex.count, draw->instance.count);
+ 
+       const uint32_t vb_size =
+-         poly_tcs_in_size(draw->vertex.count * draw->instance.count,
++         poly_tcs_in_size(draw->vertex.count, draw->instance.count,
+                           vs->info.outputs_written);
+       struct pan_ptr vb =
+          panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index e0b551f9..f40b302e 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -31,7 +31,8 @@
+ #include "pan_props.h"
+ #include "pan_samples.h"
+ 
+-#include "poly/geometry.h"
++#include "libpan/geometry.h"
++
+ #include "vk_descriptor_update_template.h"
+ #include "vk_format.h"
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 5e85038c..362a661b 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -22,7 +22,7 @@
+ #include "vk_command_buffer.h"
+ #include "vk_format.h"
+ #include "vk_meta.h"
+-#include "poly/geometry.h"
++#include "libpan/geometry.h"
+ #include "util/u_tristate.h"
+ 
+ #include "pan_fb.h"
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index bcd2fca9..bb1c0d7e 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -20,6 +20,7 @@
+ #include "panvk_macros.h"
+ #include "panvk_mempool.h"
+ 
++#include "libpan/geometry.h"
+ #include "poly/nir/poly_nir.h"
+ 
+ #include "vk_pipeline_layout.h"
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 1f202a8d..54fb9eda 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -12,7 +12,8 @@
+ 
+ #include "pan_desc.h"
+ #include "pan_util.h"
+-#include "poly/geometry.h"
++
++#include "libpan/geometry.h"
+ 
+ #include "vk_android.h"
+ #include "vk_render_pass.h"
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index b4283487..f9562b2d 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -39,7 +39,7 @@
+ #include "util/u_printf.h"
+ #include "pan_props.h"
+ #include "pan_samples.h"
+-#include "poly/geometry.h"
++#include "libpan/geometry.h"
+ 
+ static void *
+ panvk_kmod_zalloc(const struct pan_kmod_allocator *allocator, size_t size,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e8b5cc6c..675a50a7 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -31,7 +31,6 @@
+ #include "nir_builder.h"
+ #include "nir_conversion_builder.h"
+ #include "nir_deref.h"
+-#include "poly/nir/poly_nir.h"
+ 
+ #include "shader_enums.h"
+ #include "vk_graphics_state.h"
+@@ -45,6 +44,9 @@
+ #include "compiler/pan_nir.h"
+ #include "pan_shader.h"
+ 
++#include "libpan/geometry.h"
++#include "poly/nir/poly_nir.h"
++
+ #include "vk_log.h"
+ #include "vk_pipeline.h"
+ #include "vk_pipeline_layout.h"
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 8c580971..3db55f93 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -19,6 +19,15 @@
+ #define POLY_MAX_SO_BUFFERS     4
+ #define POLY_MAX_VERTEX_STREAMS 4
+ 
++/* The per-instance vertex count is padded with extra SW VS invocations up to
++ * the next multiple of POLY_SW_VS_INSTANCE_ALIGN. This can be needed for
++ * hardware with instance ID uniformity requirements. The padded vertex count
++ * applies only to the SW VS dispatch, not to the GS.
++ */
++#ifndef POLY_SW_VS_INSTANCE_ALIGN
++#define POLY_SW_VS_INSTANCE_ALIGN 1
++#endif
++
+ enum poly_gs_shape {
+    /* Indexed, where indices are encoded as:
+     *
+@@ -208,8 +217,8 @@ poly_vertex_params_set_draw(struct poly_vertex_params *p,
+                             uint32_t vertex_count, uint32_t instance_count)
+ {
+    /* Invoke VS as (vertices, instances) */
+-   p->verts_per_instance = vertex_count;
+-   p->grid[0] = vertex_count;
++   p->verts_per_instance = align(vertex_count, POLY_SW_VS_INSTANCE_ALIGN);
++   p->grid[0] = p->verts_per_instance;
+    p->grid[1] = instance_count;
+ }
+ 
+@@ -376,8 +385,11 @@ poly_tcs_in_offs_el(uint vtx, gl_varying_slot location,
+ }
+ 
+ static inline uint
+-poly_tcs_in_size(uint32_t vertices_in_patch, uint64_t crosslane_vs_out_mask)
++poly_tcs_in_size(uint32_t vertex_count, uint32_t instance_count,
++                 uint64_t crosslane_vs_out_mask)
+ {
++   uint32_t vertices_in_patch =
++      align(vertex_count, POLY_SW_VS_INSTANCE_ALIGN) * instance_count;
+    return vertices_in_patch * util_bitcount64(crosslane_vs_out_mask) * 16;
+ }
+ 
+@@ -637,7 +649,7 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+ 
+    /* We need to allocate VS and GS count buffers, do so now */
+    uint vertex_buffer_size =
+-      poly_tcs_in_size(vertex_count * instance_count, vs_outputs);
++      poly_tcs_in_size(vertex_count, instance_count, vs_outputs);
+ 
+    if (is_prefix_summing) {
+       p->count_buffer = poly_heap_alloc(

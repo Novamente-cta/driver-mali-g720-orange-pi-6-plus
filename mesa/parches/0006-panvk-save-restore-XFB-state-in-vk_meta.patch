@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Fri, 10 Apr 2026 21:02:33 -0700
+Subject: [PATCH 06/16] panvk: save/restore XFB state in vk_meta
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+---
+ src/panfrost/vulkan/panvk_cmd_meta.h    |  6 ++++++
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c | 13 ++++++++++++-
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_cmd_meta.h b/src/panfrost/vulkan/panvk_cmd_meta.h
+index c06d0910..d8863db8 100644
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -72,6 +72,12 @@ struct panvk_cmd_meta_graphics_save_ctx {
+    struct panvk_occlusion_query_state occlusion_query;
+    bool cond_render_enabled;
+    bool cond_render_inherited;
++
++#if PAN_ARCH >= 10
++   /* None of the vk_meta commands use XFB, so we don't need to save/restore
++    * any of the other state */
++   bool xfb_active;
++#endif
+ };
+ 
+ void panvk_per_arch(cmd_meta_resolve_attachments)(
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 04172e9f..fa573965 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -157,12 +157,19 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+    save_ctx->dyn_state.vi = cmdbuf->state.gfx.dynamic.vi;
+    save_ctx->dyn_state.sl = cmdbuf->state.gfx.dynamic.sl;
+    save_ctx->occlusion_query = cmdbuf->state.gfx.occlusion_query;
++#if PAN_ARCH >= 10
++   save_ctx->xfb_active = cmdbuf->state.gfx.xfb.active;
++#endif
+ 
+-   /* Ensure occlusion queries are disabled */
++   /* Ensure occlusion queries and XFB are disabled */
+    cmdbuf->state.gfx.occlusion_query.ptr = 0;
+    cmdbuf->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
+    gfx_state_set_dirty(cmdbuf, OQ);
+ 
++#if PAN_ARCH >= 10
++   cmdbuf->state.gfx.xfb.active = false;
++#endif
++
+    cmdbuf->state.gfx.vk_meta = true;
+ #if PAN_ARCH >= 10
+    save_ctx->cond_render_enabled = cmdbuf->state.cond_render.enabled;
+@@ -230,6 +237,10 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+    cmdbuf->state.gfx.tcs.desc.res_table = 0;
+ #endif
+ 
++#if PAN_ARCH >= 10
++   cmdbuf->state.gfx.xfb.active = save_ctx->xfb_active;
++#endif
++
+    cmdbuf->vk.dynamic_graphics_state = save_ctx->dyn_state.all;
+    cmdbuf->state.gfx.dynamic.vi = save_ctx->dyn_state.vi;
+    cmdbuf->state.gfx.dynamic.sl = save_ctx->dyn_state.sl;

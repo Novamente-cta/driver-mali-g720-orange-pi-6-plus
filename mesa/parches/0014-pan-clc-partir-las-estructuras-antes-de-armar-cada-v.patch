@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:33:20 +0000
+Subject: [PATCH 14/16] pan/clc: partir las estructuras antes de armar cada
+ variante
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+nir_split_struct_vars crea derefs con el tamaño de puntero de la etapa. Si corre
+sobre la variante de cómputo (32 bits) y no sobre el kernel (64 bits), mezcla
+tamaños y rompe los núcleos con estructuras locales, como el teselador.
+
+---
+ src/panfrost/clc/pan_compile.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/clc/pan_compile.c b/src/panfrost/clc/pan_compile.c
+index 95d82832..164ddb74 100644
+--- a/src/panfrost/clc/pan_compile.c
++++ b/src/panfrost/clc/pan_compile.c
+@@ -61,7 +61,6 @@ optimize(nir_shader *nir)
+    do {
+       progress = false;
+ 
+-      NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
+       NIR_PASS(progress, nir, nir_lower_var_copies);
+       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+ 
+@@ -129,6 +128,12 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size, unsigned arch)
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_deref);
+ 
++   /* Split structs while this is still a kernel. New variable derefs take their
++    * size from the shader stage, and the compute shaders built for each variant
++    * have 32-bit pointers while the derefs of the library are 64-bit.
++    */
++   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
++
+    /* We can't deal with constant data, get rid of it */
+    nir_lower_constant_to_temp(nir);
+ 

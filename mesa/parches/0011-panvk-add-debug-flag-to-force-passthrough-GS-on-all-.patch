@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Tue, 3 Feb 2026 23:50:38 -0800
+Subject: [PATCH 11/16] panvk: add debug flag to force passthrough GS on all
+ draws
+
+The XFB CTS tests do not actually exercise that many situations. So, we
+can hunt for bugs by enabling the passthrough GS path even on non-XFB
+tests where it is not necessary.
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h     | 3 ++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c    | 2 +-
+ src/panfrost/vulkan/panvk_instance.c           | 1 +
+ src/panfrost/vulkan/panvk_instance.h           | 1 +
+ src/panfrost/vulkan/panvk_physical_device.c    | 4 ++++
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ src/panfrost/vulkan/panvk_vX_shader.c          | 3 +++
+ 7 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 5daa1522..6913beca 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -960,7 +960,8 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+     */
+     bool may_compute_vs =
+        dev->vk.enabled_features.geometryShader ||
+-       dev->vk.enabled_features.transformFeedback;
++       dev->vk.enabled_features.transformFeedback ||
++       PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
+ 
+    switch (subqueue) {
+    case PANVK_SUBQUEUE_VERTEX_TILER:
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 89284530..0aee8b68 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1017,7 +1017,7 @@ prepare_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+    uint32_t xfb_outputs = vs->vs.xfb_info ? vs->vs.xfb_info->output_count : 0;
+    /* TODO: we could take into account which xfb buffers are actually bound
+     * and whether xfb is active */
+-   bool needs_gs = xfb_outputs != 0;
++   bool needs_gs = xfb_outputs != 0 || PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
+ 
+    /* If we have a passthrough GS bound that we don't need anymore, unbind it */
+    if (!needs_gs && gs && gs->gs.is_passthrough) {
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index b5198855..a60c0ddc 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -54,6 +54,7 @@ static const struct debug_control panvk_debug_options[] = {
+    {"no_extended_va_range", PANVK_DEBUG_NO_EXTENDED_VA_RANGE},
+    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+    {"no_crc", PANVK_DEBUG_NO_CRC},
++   {"force_passthrough_gs", PANVK_DEBUG_FORCE_PASSTHROUGH_GS},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 4b9a5285..b008e0fe 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -35,6 +35,7 @@ enum panvk_debug_flags {
+    PANVK_DEBUG_NO_EXTENDED_VA_RANGE = 1 << 17,
+    PANVK_DEBUG_HSR_PREPASS = 1 << 18,
+    PANVK_DEBUG_NO_CRC = 1 << 19,
++   PANVK_DEBUG_FORCE_PASSTHROUGH_GS = 1 << 20
+ };
+ 
+ extern uint64_t panvk_debug;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 9c14f7f0..6340272e 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -149,6 +149,10 @@ init_shader_caches(struct panvk_physical_device *device,
+    _mesa_blake3_update(&blake3_ctx, &device->kmod.dev->props.gpu_id,
+                      sizeof(device->kmod.dev->props.gpu_id));
+ 
++   bool force_passthrough_gs = PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
++   _mesa_blake3_update(&blake3_ctx, &force_passthrough_gs,
++                       sizeof(force_passthrough_gs));
++
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index c342e59f..3c54d95f 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -376,7 +376,7 @@ panvk_per_arch(get_physical_device_features)(
+       .uniformAndStorageBuffer16BitAccess = true,
+       .storagePushConstant16 = true,
+       .storageInputOutput16 = true,
+-      .multiview = true,
++      .multiview = !PANVK_DEBUG(FORCE_PASSTHROUGH_GS),
+       .multiviewGeometryShader = false,
+       .multiviewTessellationShader = false,
+       .variablePointersStorageBuffer = true,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 3e7b95ef..34b08ba0 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1628,6 +1628,9 @@ panvk_compile_shader(struct panvk_device *dev,
+    case MESA_SHADER_VERTEX: {
+       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
+ 
++      if (PANVK_DEBUG(FORCE_PASSTHROUGH_GS))
++         next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
++
+       if (info->nir->xfb_info != NULL) {
+          memcpy(shader->vs.xfb_stride, info->nir->info.xfb_stride,
+                 sizeof(info->nir->info.xfb_stride));

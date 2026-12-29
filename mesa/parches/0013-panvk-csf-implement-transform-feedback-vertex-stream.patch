@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Tue, 2 Jun 2026 21:17:01 -0700
+Subject: [PATCH 13/16] panvk/csf: implement transform feedback vertex streams
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c    | 13 ++++++++++---
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c        |  4 ++++
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 10 ++++++----
+ 3 files changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 0aee8b68..0ceeefe2 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4140,6 +4140,9 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (result != VK_SUCCESS)
+       return;
+ 
++   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
++   assert(cmdbuf->state.gfx.tcs.shader == NULL);
++
+    /* If there's no hardware vertex shader, then nothing is going to generate
+     * positions so it's all undefined and we can skip the draw.  If we don't,
+     * we can end up in a situation where the IDVS faults.
+@@ -4147,6 +4150,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->spd))
+       return;
+ 
++   /* Unless we have a multistream GS, all vertices are output to stream 0,
++    * and we can skip draws with nonzero rasterization stream unless there are
++    * other side effects. */
++   if (cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream != 0 &&
++       (gs && !gs->gs.info.multistream && !cmdbuf->state.gfx.xfb.active))
++      return;
++
+    /* Needs to be done before get_fs() is called because it depends on
+     * fs.required being initialized. */
+    cmdbuf->state.gfx.fs.required =
+@@ -4191,9 +4201,6 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (draw.indirect.buffer_dev_addr)
+       patch_vs_attribs(cmdbuf, &draw);
+ 
+-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+-   assert(cmdbuf->state.gfx.tcs.shader == NULL);
+-
+    if (gs) {
+       /* The polygon pipeline requires restarts to be unrolled first */
+       if (draw.index.restart_enable)
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 54fb9eda..52c657ad 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -986,6 +986,10 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+       set_gfx_sysval(cmdbuf, dirty_sysvals, poly.provoking_vertex, provoking);
+    }
+ 
++   if (dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZATION_STREAM))
++      set_gfx_sysval(cmdbuf, dirty_sysvals, poly.rasterization_stream,
++                     cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream);
++
+ #if PAN_ARCH < 9
+    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+    struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 2374a510..22acf1e7 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -18,6 +18,8 @@
+ #include "vk_limits.h"
+ #include "vk_shader_module.h"
+ 
++#include "poly/geometry.h"
++
+ #include "panvk_instance.h"
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_draw.h"
+@@ -560,7 +562,7 @@ panvk_per_arch(get_physical_device_features)(
+       .extendedDynamicState3ColorBlendEnable = true,
+       .extendedDynamicState3ColorBlendEquation = true,
+       .extendedDynamicState3ColorWriteMask = true,
+-      .extendedDynamicState3RasterizationStream = false,
++      .extendedDynamicState3RasterizationStream = true,
+       .extendedDynamicState3ConservativeRasterizationMode = PAN_ARCH >= 11,
+       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
+       .extendedDynamicState3DepthClipEnable = true,
+@@ -712,7 +714,7 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* VK_EXT_transform_feedback */
+       .transformFeedback = instance->drirc.misc.enable_gs_xfb,
+-      .geometryStreams = false,
++      .geometryStreams = instance->drirc.misc.enable_gs_xfb,
+ 
+       /* VK_EXT_rgba10x6_formats */
+       .formatRgba10x6WithoutYCbCrSampler = PAN_ARCH >= 11,
+@@ -1483,7 +1485,7 @@ panvk_per_arch(get_physical_device_properties)(
+       properties->maxGeometryTotalOutputComponents = 1024;
+ 
+       /* VK_EXT_transform_feedback */
+-      properties->maxTransformFeedbackStreams = 1;
++      properties->maxTransformFeedbackStreams = POLY_MAX_VERTEX_STREAMS;
+       properties->maxTransformFeedbackBuffers = MAX_XFB_BUFFERS;
+       properties->maxTransformFeedbackBufferSize = panvk_get_max_buffer_size(device);
+       properties->maxTransformFeedbackStreamDataSize = 2048;
+@@ -1491,7 +1493,7 @@ panvk_per_arch(get_physical_device_properties)(
+       properties->maxTransformFeedbackBufferDataStride = 2048;
+       properties->transformFeedbackQueries = false;
+       properties->transformFeedbackStreamsLinesTriangles = true;
+-      properties->transformFeedbackRasterizationStreamSelect = false; /* TODO depends on streams */
++      properties->transformFeedbackRasterizationStreamSelect = true;
+       properties->transformFeedbackDraw = false;
+    }
+ 

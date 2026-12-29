@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Olivia Lee <olivia.lee@collabora.com>
+Date: Mon, 26 Jan 2026 13:17:16 -0800
+Subject: [PATCH 07/16] panvk: initialize XFB query fields
+
+We don't support queries yet, but we need to set these to OOB addresses
+because the shader will try to update them unconditionally.
+
+Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
+Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index fa0a56df..8d72ef15 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -863,6 +863,18 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+       gp->output_index_buffer = gs_index_buffer.gpu;
+    }
+ 
++   /* TODO: queries */
++   for (unsigned i = 0; i < ARRAY_SIZE(gp->prims_generated_counter); i++) {
++      gp->prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
++      gp->xfb_prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
++   }
++
++   /* these queries are only used for gallium */
++   gp->xfb_any_overflow = PAN_SHADER_OOB_ADDRESS;
++   for (unsigned i = 0; i < MAX_XFB_BUFFERS; i++) {
++      gp->xfb_overflow[i] = PAN_SHADER_OOB_ADDRESS;
++   }
++
+    if (cmdbuf->state.gfx.xfb.active) {
+       for (unsigned i = 0; i < MAX_XFB_BUFFERS; i++) {
+          gp->xfb_base_original[i] = cmdbuf->state.gfx.xfb.buffers[i].addr;
