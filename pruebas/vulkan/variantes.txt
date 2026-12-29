@@ -1,0 +1,26 @@
+vs vertice.vert
+vs_punto vertice.vert -DPUNTO
+vs_recorte vertice.vert -DRECORTE
+vs_vista vertice.vert -DVISTA
+vs_escribe vertice.vert -DESCRIBE
+vs_captura vertice.vert -DCAPTURA
+tcs control.tesc
+tcs_64 control.tesc -DNIVEL=64.0
+tcs_1 control.tesc -DNIVEL=1.0
+tes evaluacion.tese
+tes_impar evaluacion.tese -DESPACIADO=fractional_odd_spacing
+tes_par evaluacion.tese -DESPACIADO=fractional_even_spacing
+tes_cuadrado evaluacion.tese -DDOMINIO=quads -DCUADRADO
+tes_cuadrado_par evaluacion.tese -DDOMINIO=quads -DCUADRADO -DESPACIADO=fractional_even_spacing
+tes_linea evaluacion.tese -DDOMINIO=isolines -DCUADRADO
+tes_punto evaluacion.tese -DPUNTO
+tes_recorte evaluacion.tese -DRECORTE
+tes_escribe evaluacion.tese -DESCRIBE
+gs geometria.geom
+gs_recorte geometria.geom -DRECORTE
+gs_vista geometria.geom -DVISTA
+gs_escribe geometria.geom -DESCRIBE
+fs fragmento.frag
+fs_primitiva fragmento.frag -DPRIMITIVA
+fs_vista fragmento.frag -DVISTA
+fs_recorte fragmento.frag -DRECORTE

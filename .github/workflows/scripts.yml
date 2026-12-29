@@ -15,6 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Revisar los scripts
-        run: shellcheck -x scripts/mali-g720 scripts/*.sh pruebas/*.sh mesa/*.sh
+        run: shellcheck -x scripts/mali-g720 scripts/*.sh pruebas/*.sh pruebas/vulkan/*.sh mesa/*.sh
       - name: La protección vuelve siempre al driver original
         run: sudo pruebas/probar_proteccion.sh
+
+  comparador:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar la comparación de Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends glslang-tools libvulkan-dev mesa-vulkan-drivers
+          pruebas/vulkan/armar.sh comparar
+      - name: La referencia coincide consigo misma
+        run: ./comparar -d llvmpipe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparar-arm64
+          path: comparar
+          if-no-files-found: error

@@ -11,17 +11,21 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | Parte | Versión | Qué da |
 | --- | --- | --- |
 | Módulo del kernel `panthor` | 1.0.0, para Linux 6.19 | Estabilidad, recuperación sin reiniciar, frecuencia real |
-| Mesa | 26.3.3 | OpenGL, Vulkan y OpenCL |
+| Mesa | Desarrollo de la 27.0, con [19 parches](mesa/parches) | OpenGL, Vulkan y OpenCL |
 
-| API | Versión | Driver |
-| --- | --- | --- |
-| Vulkan | 1.4 | PanVK |
-| OpenGL ES | 3.1 | Panfrost |
-| OpenGL | 3.1 | Panfrost |
-| OpenCL | 3.0 | Rusticl |
+| API | Arm declara para esta GPU | Mesa 26.2 de Ubuntu | Este driver |
+| --- | --- | --- | --- |
+| Vulkan | 1.3 | 1.4, sin geometría ni teselación | 1.4, con las dos |
+| OpenGL ES | 3.2 | 3.1 | 3.2 |
+| OpenGL | No lo ofrece | 3.1 | 4.6 |
+| OpenCL | 3.0 | 3.0 | 3.0 |
 
-**OpenGL 4.x no está disponible para esta GPU.** Panfrost no implementa sombreadores de geometría ni teselación, y es
-el único driver libre de OpenGL para ella. Lo que necesite más que OpenGL 3.1 tiene que usar Vulkan.
+La última columna es lo que anuncia el driver nuevo **en un simulador, sin GPU**. Falta comprobar en la placa que
+dibuja bien. OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
+
+La Mali-G720 no tiene hardware para geometría, teselación, planos de recorte, más de una vista por dibujo ni polígonos
+en líneas. El driver los resuelve con sombreadores de cómputo y de fragmentos. Los dibujos que no los usan siguen el
+camino directo de siempre.
 
 ## Qué corrige
 
@@ -41,7 +45,7 @@ El detalle y la evidencia están en [docs/diagnostico.md](docs/diagnostico.md).
 
 - Orange Pi 6 Plus con un kernel **6.19** para Sky1 y sus encabezados. Probado con `6.19.4-sky1-latest.r2`.
 - Un compilador de C y `make`.
-- Para los paquetes de Mesa, **Ubuntu 26.04** (o Armbian con esa base) ARM64.
+- Para Mesa, **Ubuntu 26.04** (o Armbian con esa base) ARM64.
 
 ## Usar
 
@@ -71,6 +75,18 @@ hacerlo. Si el módulo nuevo no carga, ese mismo arranque sigue con el original.
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 
 > No suspendas el equipo con este driver: ese camino todavía no está probado.
+
+### Probar Mesa sin instalarla
+
+Cambia variables de un solo programa. El sistema queda igual y no hace falta reiniciar.
+
+```bash
+pruebas/sin_instalar.sh <carpeta de Mesa> vulkaninfo --summary
+pruebas/sin_instalar.sh <carpeta de Mesa> ./comparar    # 49 dibujos, contra el Vulkan por CPU
+```
+
+`comparar` se compila con `pruebas/vulkan/armar.sh comparar`. Usa el módulo del kernel que esté cargado: con el
+original, una prueba puede colgar la GPU igual que hoy.
 
 ### Probar la GPU
 

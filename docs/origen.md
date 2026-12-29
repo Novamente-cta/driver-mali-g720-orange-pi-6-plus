@@ -57,5 +57,16 @@ Está reunida en [`panthor_sky1.c`](../kernel/panthor_sky1.c), con enganches mí
 
 ## Mesa
 
-Fuente oficial de [Mesa](https://mesa3d.org) 26.3.3 con el empaquetado de Ubuntu 26.3.2-2ubuntu1. Un solo cambio:
-OpenCL queda activo para Panfrost sin configurar nada. Ver [`mesa/construir.sh`](../mesa/construir.sh).
+Rama de desarrollo de [Mesa](https://mesa3d.org) en el commit `44a9ebbe9aa` (MIT), con los parches de
+[`mesa/parches`](../mesa/parches). Se arma con [`mesa/construir.sh`](../mesa/construir.sh).
+
+| Parches | De dónde salen |
+| --- | --- |
+| 0001 a 0013: geometría y captura de vértices | Olivia Lee (Collabora), propuestos a Mesa y todavía sin integrar |
+| 0014 a 0016: teselación, y geometría en dibujos indirectos | Propios, sobre libpoly, la biblioteca de Mesa que nació para las GPU de Apple |
+| 0017: recorte y 16 vistas | Propio |
+| 0018: tamaños en 64 bits y dibujos que no entran | Propio |
+| 0019: modos de polígono, escrituras desde vértices y alfa a uno | Propio |
+
+Tres comportamientos del hardware que usan los parches propios los midió [zenithblue](https://github.com/zenithblue) en
+una Mali-G615: un varying que nadie escribe se lee como cero, la capa y la vista comparten byte, y el umbral de descarte.
