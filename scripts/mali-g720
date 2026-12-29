@@ -141,7 +141,8 @@ frecuencia() {
 	fi
 	[[ $# -eq 2 && $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ ]] || falla "uso: mali-g720 frecuencia <mín> <máx>, en MHz"
 	(($1 <= $2)) || falla "el mínimo no puede ser mayor que el máximo"
-	arranque_nuevo && [[ -r /sys/module/panthor/version ]] || falla "sólo se cambia con el driver nuevo en uso"
+	arranque_nuevo || falla "sólo se cambia con el driver nuevo en uso"
+	[[ -r /sys/module/panthor/version ]] || falla "está cargado el módulo original"
 	disponibles=$(<"${DEVFREQ}/available_frequencies")
 	for valor in "$@"; do
 		[[ " ${disponibles} " == *" ${valor}000000 "* ]] || falla "${valor} MHz no está entre: ${disponibles//000000/}"
