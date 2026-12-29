@@ -1,6 +1,28 @@
 # Resultados medidos
 
-**El módulo nuevo todavía no se cargó nunca.** Lo medido en la placa es con la Mesa nueva sobre el módulo original.
+## Módulo y Mesa nuevos, primer arranque (29/12/2026)
+
+Módulo 1.0.0 y Mesa con 24 parches, GPU fija en 600 MHz. La sesión gráfica arrancó sola y el kernel no registró fallas
+de la GPU, salvo la que provoca a propósito la fila «sin caché».
+
+| Qué | Con la caché L2 | Con `sky1_l2_cache=0`, como el módulo original |
+| --- | --- | --- |
+| `pruebas/atomicas.py` | **1024 de 1024** | 0 de 1024, con `GPU_CACHEABILITY_FAULT` |
+| `carga_gl`, un proceso, cuadros por segundo | **26 y 30** (31 en otra corrida) | 12 y 12 |
+
+La única diferencia entre las columnas es esa opción, cambiada en el mismo arranque y alternando corridas de 8 segundos.
+La caché es lo que arregla las atómicas, y en esta carga más que duplica el rendimiento. **No es una comparación contra
+el módulo original**, que además corría a 1000 MHz.
+
+| Qué | Resultado |
+| --- | --- |
+| Dibujos de Vulkan contra la CPU | 57 de 58, el mismo pendiente que antes (`lineas-recorte`) |
+| `pruebas/opencl.py`, con `RUSTICL_ENABLE=panfrost` | OpenCL 3.0; 65536 cuentas y un contador atómico, todo igual que la CPU |
+| `pruebas/probar.sh carga 60`, 12 procesos a la vez | Ninguno falló ni perdió la GPU |
+| Frecuencia real, leída del firmware | 600 MHz, la pedida |
+
+**Falta medir:** horas de uso. Un minuto de carga no prueba que se terminaron los cuelgues, que con el original aparecían
+cada varios días. Tampoco se probó la recuperación (`probar.sh reset`), más de 600 MHz ni suspender.
 
 ## Mesa nueva sobre el módulo original, en la GPU real (29/12/2026)
 
@@ -34,7 +56,7 @@ de Vulkan, y OpenGL 4.6 todavía no tiene pruebas propias en la placa.
 | CPU (llvmpipe) | 1024 | 1023 | 1024 |
 
 Este driver ya no las necesita, pero **los programas que las usen siguen recibiendo datos equivocados** con el módulo
-original. Que el módulo nuevo lo arregle es lo esperable (ver [diagnóstico](diagnostico.md)), y **falta medirlo**.
+original. El módulo nuevo lo arregla.
 
 ## En simulador (29/12/2026)
 

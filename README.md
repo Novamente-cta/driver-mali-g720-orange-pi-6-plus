@@ -3,7 +3,7 @@
 Driver de la GPU Mali-G720 (Immortalis MC10) de la **Orange Pi 6 Plus** (CIX Sky1, CD8180) para Linux.
 Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cuelga y obliga a reiniciar, y actualiza Mesa.
 
-> **Estado: en prueba.** El módulo compila sin advertencias. Todavía no tiene horas de uso acumuladas en la placa.
+> **Estado: en prueba.** Arranca y pasa las pruebas en la placa. Todavía no tiene horas de uso acumuladas.
 > Los resultados medidos se publican en [docs/resultados.md](docs/resultados.md).
 
 ## Qué incluye
@@ -20,8 +20,10 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | OpenGL | No lo ofrece | 3.1 | 4.6 |
 | OpenCL | 3.0 | 3.0 | 3.0 |
 
-En la GPU real, sobre el módulo original, **57 de los 58 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenGL
-anuncia 4.6 y ES 3.2. OpenCL todavía no se probó en la placa, y el módulo nuevo no se cargó.
+En la GPU real, **57 de los 58 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenCL calcula bien.
+
+Por ahora hay que pedirlo: OpenGL 4.6 aparece con `MESA_LOADER_DRIVER_OVERRIDE=zink panvk_enable_gs_xfb=true` delante del
+programa, y OpenCL con `RUSTICL_ENABLE=panfrost`. Sin eso, OpenGL sigue siendo el 3.1 de Panfrost.
 OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
 
 La Mali-G720 no tiene hardware para geometría, teselación, planos de recorte, más de una vista por dibujo ni polígonos
@@ -37,7 +39,7 @@ camino directo de siempre.
 3. **Una falla del firmware dejaba la placa sin GPU.** Ahora, si el reinicio normal no alcanza, se usa la línea de
    reset del chip y la sesión sigue.
 4. **La caché L2 de la GPU estaba anulada.** Se activa, y se evita la caché del sistema, que las pantallas no ven.
-   Con ella anulada, **las operaciones atómicas de la GPU no funcionan**: medido, y falta medir que esto lo arregle.
+   Con ella anulada, las operaciones atómicas de la GPU no funcionan y la prueba de carga corre a menos de la mitad de velocidad.
 5. **Dos niveles de frecuencia no eran frecuencias.** 72 y 216 MHz codifican cuántos núcleos encender. Se descartan.
 6. **Faltaban 31 correcciones** de Panthor ya aceptadas en el kernel oficial.
 
@@ -95,6 +97,8 @@ original, una prueba puede colgar la GPU igual que hoy.
 ```bash
 sudo pruebas/probar.sh carga 60             # estabilidad y memoria
 sudo pruebas/probar.sh rendimiento
+python3 -I pruebas/atomicas.py              # las cuentas compartidas de la GPU
+RUSTICL_ENABLE=panfrost python3 -I pruebas/opencl.py
 sudo pruebas/probar.sh reset hard           # provoca un reinicio de la GPU y verifica que vuelva
 ```
 
