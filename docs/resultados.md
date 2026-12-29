@@ -1,5 +1,20 @@
 # Resultados medidos
 
+## Tercer arranque: OpenGL 4.6 sin variables y 600 a 1000 MHz (29/12/2026)
+
+Módulo 1.0.0 y Mesa con 27 parches, ya instalados. Lo que antes se había simulado quedó igual en un arranque real. Son
+minutos de prueba, sin fallas en el kernel.
+
+| Qué | Resultado |
+| --- | --- |
+| Programas en Wayland, X11, GBM, GLX y sin ventana | OpenGL 4.6 y OpenGL ES 3.2, sin definir variables |
+| `pruebas/opencl.py`, sin `RUSTICL_ENABLE` | OpenCL 3.0, 65536 de 65536 |
+| Dibujos de Vulkan contra la CPU | **60 de 60** |
+| `pruebas/atomicas.py` | 1024 de 1024 |
+| `pruebas/probar.sh carga 30`, 12 procesos | Ninguno falló ni perdió la GPU |
+| Blender 5.0.1 con EEVEE, sin variables | OpenGL 4.6, 7,0 s, imagen idéntica a la del primer arranque |
+| Frecuencia | Rango de 600 a 1000 MHz aplicado al arrancar; llega a 1000 con carga y vuelve a 600. 60 °C al terminar |
+
 ## OpenGL 4.6 para todos, 1000 MHz y mucha geometría (29/12/2026)
 
 Módulo 1.0.0. Las medidas de «Mesa nueva» se hicieron en un espacio de montajes aparte, como queda después de reiniciar.
