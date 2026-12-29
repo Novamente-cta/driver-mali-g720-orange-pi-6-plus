@@ -30,7 +30,7 @@ apt-get install --yes --no-install-recommends \
 	libxcb-dri3-dev libxcb-glx0-dev libxcb-keysyms1-dev libxcb-present-dev libxcb-randr0-dev \
 	libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxrandr-dev \
 	libxshmfence-dev libxxf86vm-dev libzstd-dev meson ninja-build pkgconf python3-mako \
-	python3-packaging python3-yaml rustc rustfmt spirv-tools zlib1g-dev
+	python3-packaging python3-yaml rustc rustfmt spirv-tools-dev zlib1g-dev
 
 git init --quiet "${trabajo}/mesa"
 cd "${trabajo}/mesa"
@@ -42,8 +42,8 @@ git -c user.name=mali-g720 -c user.email=noreply@github.com am --quiet "${reposi
 export LDFLAGS="-Wl,-rpath,${DESTINO}" PATH="/usr/lib/llvm-${LLVM}/bin:/usr/lib/ccache:${PATH}"
 opciones=(
 	--buildtype=release -Db_ndebug=true --prefix=/usr --libdir=lib
-	-Dplatforms=x11,wayland -Dglvnd=enabled -Dglx=dri -Degl=enabled -Dgbm=enabled
-	-Dgallium-drivers=panfrost,zink -Dvulkan-drivers=panfrost
+	'-Dplatforms=x11,wayland' -Dglvnd=enabled -Dglx=dri -Degl=enabled -Dgbm=enabled
+	'-Dgallium-drivers=panfrost,zink' -Dvulkan-drivers=panfrost
 	-Dgallium-rusticl=true -Dgallium-rusticl-enable-drivers=panfrost
 	-Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dbuild-tests=false
 )
@@ -67,4 +67,5 @@ faltan=$(find "${salida}" -type f -name '*.so*' -exec env LD_LIBRARY_PATH="${sal
 
 cd "${salida}"
 echo "Mesa ${BASE} con $(find "${repositorio}/mesa/parches" -name '*.patch' | wc -l) parches" >VERSION
-find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
+find . -type f -print0 | sort -z | xargs -0 sha256sum >"${trabajo}/SHA256SUMS"
+cp "${trabajo}/SHA256SUMS" .
