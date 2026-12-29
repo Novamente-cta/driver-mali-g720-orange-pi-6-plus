@@ -20,7 +20,7 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | OpenGL | No lo ofrece | 3.1 | 4.6 |
 | OpenCL | 3.0 | 3.0 | 3.0 |
 
-En la GPU real, **57 de los 58 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenCL calcula bien.
+En la GPU real, **los 60 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenCL calcula bien.
 
 Por ahora hay que pedirlo: OpenGL 4.6 aparece con `MESA_LOADER_DRIVER_OVERRIDE=zink panvk_enable_gs_xfb=true` delante del
 programa, y OpenCL con `RUSTICL_ENABLE=panfrost`. Sin eso, OpenGL sigue siendo el 3.1 de Panfrost.
@@ -87,7 +87,7 @@ Cambia variables de un solo programa. El sistema queda igual y no hace falta rei
 
 ```bash
 pruebas/sin_instalar.sh <carpeta de Mesa> vulkaninfo --summary
-pruebas/sin_instalar.sh <carpeta de Mesa> ./comparar    # 58 dibujos, contra el Vulkan por CPU
+pruebas/sin_instalar.sh <carpeta de Mesa> ./comparar    # 60 dibujos, contra el Vulkan por CPU
 ```
 
 `comparar` se compila con `pruebas/vulkan/armar.sh comparar`. Usa el módulo del kernel que esté cargado: con el

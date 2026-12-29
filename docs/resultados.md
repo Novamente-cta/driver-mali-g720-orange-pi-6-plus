@@ -1,13 +1,25 @@
 # Resultados medidos
 
+## Segundo arranque: escritorio con la GPU y 60 de 60 dibujos (29/12/2026)
+
+Módulo 1.0.0 y Mesa con 25 parches, 600 MHz. Sin fallas en el kernel durante las pruebas.
+
+| Qué | Resultado |
+| --- | --- |
+| Compositor y ventanas, Wayland y X11 | Mali-G720 con Panfrost, OpenGL 3.1. Con las variables de Zink, 4.6 |
+| Dibujos de Vulkan contra la CPU | **60 de 60**, con dos casos nuevos de líneas recortadas |
+| `pruebas/atomicas.py` | 1024 de 1024 |
+
+`lineas-recorte` pasó de 418 a 734 píxeles dibujados, contra 733 de la CPU, con ninguno distinto (parche 0025).
+
 ## Módulo y Mesa nuevos, primer arranque (29/12/2026)
 
 Módulo 1.0.0 y Mesa con 24 parches, GPU fija en 600 MHz. El kernel no registró fallas de la GPU, salvo la que provoca a propósito
 la columna sin caché.
 
 **En este arranque el escritorio dibujó con la CPU**, por un error de esta Mesa: libgbm buscaba en una carpeta que no
-existe. El módulo no tuvo que ver, y las medidas de abajo no pasan por el escritorio. Ya está corregido en la compilación;
-falta comprobarlo con un arranque.
+existe. El módulo no tuvo que ver, y las medidas de abajo no pasan por el escritorio. Corregido en el
+segundo arranque.
 
 | Qué | Con la caché L2 | Con `sky1_l2_cache=0`, como el módulo original |
 | --- | --- | --- |
