@@ -61,6 +61,10 @@ struct caso {
 	/* 0: sin condición. Si no, el valor de la condición más uno. */
 	int condicion;
 	int instancias;
+	/* llvmpipe dibuja todas las vistas en la primera capa cuando hay distancias de recorte. Si están,
+	 * la referencia se arma capa por capa, sin multivista, con el sombreador de cada una.
+	 */
+	const char *vs_capas[CAPAS];
 };
 
 static const struct caso CASOS[] = {
@@ -117,7 +121,8 @@ static const struct caso CASOS[] = {
 	{"precision-media-lineas", "vs_media", .fs = "fs_media", .poligono = VK_POLYGON_MODE_LINE},
 	{"precision-media-escribe", "vs_media_escribe", .fs = "fs_media", .compara_datos = true},
 	{"multivista", "vs_multivista", .fs = "fs", .multivista = true},
-	{"multivista-recorte", "vs_multivista_recorte", .fs = "fs_recorte", .multivista = true},
+	{"multivista-recorte", "vs_multivista_recorte", .fs = "fs_recorte", .multivista = true,
+	 .vs_capas = {"vs_recorte", "vs_recorte_corrido"}},
 	{"multivista-vistas", "vs_multivista_vista", .fs = "fs_vista", .multivista = true},
 	{"multivista-escribe", "vs_multivista_escribe", .fs = "fs", .multivista = true, .compara_datos = true},
 	{"alfa-a-uno", "vs", .fs = "fs", .alfa_a_uno = true},
@@ -614,6 +619,24 @@ static void correr(const struct dispositivo *d, const struct caso *c, struct res
 	vkDestroyPipeline(d->logico, tuberia, NULL);
 }
 
+static void correr_referencia(const struct dispositivo *d, const struct caso *c, struct resultado *r)
+{
+	if (!c->vs_capas[0]) {
+		correr(d, c, r);
+		return;
+	}
+	static struct resultado capa;
+	const size_t bytes = BYTES_IMAGEN / CAPAS;
+	for (int i = 0; i < CAPAS; i++) {
+		struct caso una = *c;
+		una.vs = c->vs_capas[i];
+		una.multivista = false;
+		correr(d, &una, &capa);
+		memcpy(r->imagen + i * bytes, capa.imagen, bytes);
+	}
+	memcpy(r->datos, capa.datos, sizeof(r->datos));
+}
+
 /* El borde de una primitiva puede caer en el píxel de al lado: cada píxel tiene que tener uno
  * parecido en la otra imagen, a un píxel de distancia como mucho.
  */
@@ -723,7 +746,7 @@ int main(int argc, char **argv)
 		/* Si la GPU se cuelga, el último nombre en pantalla dice con qué. */
 		printf("%-30s ", c->nombre);
 		fflush(stdout);
-		correr(&referencia, c, &b);
+		correr_referencia(&referencia, c, &b);
 		correr(&probado, c, &a);
 
 		const int distintos = fmax(sin_pareja(a.imagen, b.imagen), sin_pareja(b.imagen, a.imagen));

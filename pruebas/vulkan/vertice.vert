@@ -20,6 +20,8 @@ out float gl_ClipDistance[2];
 out float gl_CullDistance[1];
 #endif
 
+const float CORRIMIENTO = 0.15;
+
 void main()
 {
 	// Triángulos en una grilla de 4 x 4, con la orientación alternada y perspectiva.
@@ -30,7 +32,11 @@ void main()
 	float angulo = float(esquina) * VUELTA / 3.0 + 0.3 * float(triangulo) + 0.5 * float(gl_InstanceIndex);
 	vec2 centro = vec2(triangulo % 4, triangulo / 4) * 0.5 - 0.75;
 #ifdef MULTIVISTA
-	centro += 0.15 * float(gl_ViewIndex);
+	centro += CORRIMIENTO * float(gl_ViewIndex);
+#endif
+#ifdef CORRIDO
+	// Lo mismo que ve la segunda vista, dibujado sin multivista.
+	centro += CORRIMIENTO;
 #endif
 	vec2 punto = centro + 0.3 * vec2(cos(angulo), sin(angulo));
 	float w = 1.0 + 0.4 * float(esquina);

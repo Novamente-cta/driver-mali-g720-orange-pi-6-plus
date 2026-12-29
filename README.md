@@ -20,8 +20,9 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | OpenGL | No lo ofrece | 3.1 | 4.6 |
 | OpenCL | 3.0 | 3.0 | 3.0 |
 
-La última columna es lo que anuncia el driver nuevo **en un simulador, sin GPU**. Falta comprobar en la placa que
-dibuja bien. OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
+La última columna es lo que anuncia el driver nuevo **en un simulador**. En la GPU real, con el módulo original, dibujan
+bien 34 de 55 casos; 20 de los otros 21 usan operaciones atómicas, que ese módulo rompe. Falta repetirlo con el nuevo.
+OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
 
 La Mali-G720 no tiene hardware para geometría, teselación, planos de recorte, más de una vista por dibujo ni polígonos
 en líneas. El driver los resuelve con sombreadores de cómputo y de fragmentos. Los dibujos que no los usan siguen el
@@ -36,6 +37,7 @@ camino directo de siempre.
 3. **Una falla del firmware dejaba la placa sin GPU.** Ahora, si el reinicio normal no alcanza, se usa la línea de
    reset del chip y la sesión sigue.
 4. **La caché L2 de la GPU estaba anulada.** Se activa, y se evita la caché del sistema, que las pantallas no ven.
+   Con ella anulada, **las operaciones atómicas de la GPU no funcionan**: medido, y falta medir que esto lo arregle.
 5. **Dos niveles de frecuencia no eran frecuencias.** 72 y 216 MHz codifican cuántos núcleos encender. Se descartan.
 6. **Faltaban 31 correcciones** de Panthor ya aceptadas en el kernel oficial.
 

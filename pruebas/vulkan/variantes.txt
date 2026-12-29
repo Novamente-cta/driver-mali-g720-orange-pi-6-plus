@@ -1,6 +1,7 @@
 vs vertice.vert
 vs_punto vertice.vert -DPUNTO
 vs_recorte vertice.vert -DRECORTE
+vs_recorte_corrido vertice.vert -DRECORTE -DCORRIDO
 vs_vista vertice.vert -DVISTA
 vs_escribe vertice.vert -DESCRIBE
 vs_captura vertice.vert -DCAPTURA

@@ -44,6 +44,13 @@ uno a tres días y sólo se confirma con días de uso.
 El driver original marcaba toda la memoria como no cacheable para la GPU, porque las pantallas no ven la caché del
 sistema (SLC). CIX lo resolvió en el kernel oficial de otra manera: la L2 se usa y lo que se evita es la SLC.
 
+**Consecuencia medida el 29/12/2026: las operaciones atómicas de la GPU no hacen nada.** Devuelven cero y no escriben,
+también con la Mesa original (`pruebas/atomicas.py`). El kernel lo informó una vez, como `GPU_CACHEABILITY_FAULT`, al
+correr geometría. Cualquier programa que cuente o reserve memoria con atómicas en la GPU recibe datos equivocados.
+
+El módulo nuevo marca la memoria como cacheable (`sky1_l2_cache`, activo por defecto). Que con eso funcionen es la
+hipótesis; se confirma corriendo la misma prueba con el módulo cargado.
+
 ### La errata TITANHW-2922
 
 En la revisión r0p0 hay que apagar la L2 antes de detener el firmware, y Panthor lo hace al revés al suspender. Mientras
