@@ -68,5 +68,5 @@ Rama de desarrollo de [Mesa](https://mesa3d.org) en el commit `44a9ebbe9aa` (MIT
 | 0018: tamaños en 64 bits y dibujos que no entran | Propio |
 | 0019: modos de polígono, escrituras desde vértices y alfa a uno | Propio |
 
-Tres comportamientos del hardware que usan los parches propios los midió [zenithblue](https://github.com/zenithblue) en
+Tres comportamientos del hardware que usan los parches propios los midió [zenithblue-oss](https://github.com/zenithblue-oss/panvk-kbase-android) en
 una Mali-G615: un varying que nadie escribe se lee como cero, la capa y la vista comparten byte, y el umbral de descarte.
