@@ -75,8 +75,7 @@ sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 
 **Reiniciá, aunque sea con el botón: vuelve el driver original.** El arranque nuevo se arma de a uno por vez, y sólo un
 apagado ordenado con la GPU sana puede armar el siguiente. Un cuelgue, un corte de luz o una pantalla negra no llegan a
-hacerlo. Si el módulo nuevo no carga, o la Mesa nueva no puede
-abrir la GPU, ese mismo arranque sigue con lo original.
+hacerlo. Si el módulo nuevo no carga, o la Mesa nueva no puede abrir la GPU, ese mismo arranque sigue con lo original.
 
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 

@@ -32,6 +32,9 @@ for d in /usr/lib/*; do
 	if [[ -d $d && ! -L $d ]]; then mkdir -p "${R}${d}" && mount --rbind "$d" "${R}${d}"
 	else cp -P "$d" "${R}${d}"; fi
 done
+# umount consulta /proc/self/mountinfo; el resto de /proc es simulado.
+mkdir "${R}/proc-real" && mount --rbind /proc "${R}/proc-real"
+ln -s /proc-real/self "${R}/proc/self"
 mount --rbind /dev/null "$(touch "${R}/dev/null" && echo "${R}/dev/null")"
 cp -r "${RAIZ}"/{scripts,kernel} "${R}/repo/"
 
