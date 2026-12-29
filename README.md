@@ -11,7 +11,7 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | Parte | Versión | Qué da |
 | --- | --- | --- |
 | Módulo del kernel `panthor` | 1.0.0, para Linux 6.19 | Estabilidad, recuperación sin reiniciar, frecuencia real |
-| Mesa | Desarrollo de la 27.0, con [21 parches](mesa/parches) | OpenGL, Vulkan y OpenCL |
+| Mesa | Desarrollo de la 27.0, con [22 parches](mesa/parches) | OpenGL, Vulkan y OpenCL |
 
 | API | Arm declara para esta GPU | Mesa 26.2 de Ubuntu | Este driver |
 | --- | --- | --- | --- |

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Tue, 27 Jan 2026 17:13:08 -0800
-Subject: [PATCH 04/21] panvk: store xfb info in panvk_shader
+Subject: [PATCH 04/22] panvk: store xfb info in panvk_shader
 
 This is a little fiddly because nir_xfb_info has a dynamic array member,
 so we have difficulty putting it inline in panvk_shader. I'm handling

@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:36:42 +0000
+Subject: [PATCH 22/22] panvk: profundidad con varias vistas, y pruebas
+ tempranas con recorte
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- El hardware recorta con la unión de los rangos que usa la transformación, y no
+  con los que pidió la aplicación. Con minDepth igual a maxDepth se perdía casi
+  todo.
+- El rango propio de VK_EXT_depth_clamp_control no reemplaza al recorte de cada
+  vista.
+- Con pruebas tempranas y recorte, los descriptores ya no esperan una
+  profundidad que el sombreador no escribe.
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 11 ++-
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c  |  1 +
+ src/panfrost/vulkan/panvk_cmd_draw.h        | 88 ++++++++++++++++++---
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c     | 53 +++----------
+ src/panfrost/vulkan/panvk_vX_shader.c       | 26 +++---
+ 5 files changed, 118 insertions(+), 61 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 1f5554d5..e00a2e88 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1560,6 +1560,8 @@ prepare_indexed_vp(struct panvk_cmd_buffer *cmdbuf)
+    if (!dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) &&
+        !dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) &&
+        !dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) &&
++       !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) &&
++       !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) &&
+        !dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE))
+       return;
+ 
+@@ -1580,7 +1582,8 @@ prepare_indexed_vp(struct panvk_cmd_buffer *cmdbuf)
+    max_x = CLAMP(max_x, min_x, UINT16_MAX);
+    max_y = CLAMP(max_y, min_y, UINT16_MAX);
+ 
+-   panvk_depth_range(&cmdbuf->state.gfx, vp, &z_min, &z_max);
++   panvk_depth_range(&cmdbuf->state.gfx, vp,
++                     &cmdbuf->vk.dynamic_graphics_state.rs, &z_min, &z_max);
+ 
+    struct mali_scissor_packed scissor;
+    pan_pack(&scissor, SCISSOR, cfg) {
+@@ -1687,7 +1690,8 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+          float z_min, z_max;
+          panvk_depth_range(&cmdbuf->state.gfx,
+                            &cmdbuf->vk.dynamic_graphics_state.vp,
+-                           &z_min, &z_max);
++                           &cmdbuf->vk.dynamic_graphics_state.rs, &z_min,
++                           &z_max);
+          cfg.min_depth = z_min;
+          cfg.max_depth = z_max;
+       }
+@@ -1759,7 +1763,8 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE)) {
+       float z_min, z_max;
+       panvk_depth_range(&cmdbuf->state.gfx,
+-                        &cmdbuf->vk.dynamic_graphics_state.vp, &z_min, &z_max);
++                        &cmdbuf->vk.dynamic_graphics_state.vp,
++                        &cmdbuf->vk.dynamic_graphics_state.rs, &z_min, &z_max);
+       cs_move32_to(b, cs_sr_reg32(b, IDVS, LOW_DEPTH_CLAMP), fui(z_min));
+       cs_move32_to(b, cs_sr_reg32(b, IDVS, HIGH_DEPTH_CLAMP), fui(z_max));
+    }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 34c7b46a..37493ffb 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -717,6 +717,7 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
+    const VkRect2D *scissor = &vp->scissors[0];
+    float minz, maxz;
+    panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
++                     &cmdbuf->vk.dynamic_graphics_state.rs,
+                      &minz, &maxz);
+ 
+    /* The spec says "width must be greater than 0.0" */
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index c1104e44..ea16c93c 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -359,9 +359,80 @@ panvk_viewport_box(const struct vk_viewport_state *vp, unsigned i,
+                  (int64_t)scissor->offset.y + scissor->extent.height);
+ }
+ 
++/* This value has been selected to get
++ * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
++ */
++#define MIN_DEPTH_CLIP_RANGE 37.7E-06f
++
++/* The transform for the depth of a viewport. It's defined as oz and pz at the
++ * start of section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
++ * end of the section, the spec defines:
++ *
++ * pz = maxDepth - minDepth         if negativeOneToOne is false
++ * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
++ * oz = minDepth                    if negativeOneToOne is false
++ * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
++ */
++static inline void
++panvk_viewport_depth_transform(const struct vk_viewport_state *vp, unsigned i,
++                               const struct vk_rasterization_state *rs,
++                               float *scale, float *offset)
++{
++   const VkViewport *viewport = &vp->viewports[i];
++   const bool clip = vk_rasterization_state_depth_clip_enable(rs);
++
++   /* Doing the viewport transform in the vertex shader and then depth
++    * clipping with the viewport depth range gets a similar result to
++    * clipping in clip-space, but loses precision when the viewport depth
++    * range is very small. When minDepth == maxDepth, this completely
++    * flattens the clip-space depth and results in never clipping.
++    *
++    * To work around this, set a lower limit on depth range when clipping is
++    * enabled. This results in slightly incorrect fragment depth values, and
++    * doesn't help with the precision loss, but at least clipping isn't
++    * completely broken.
++    */
++   float z_min = viewport->minDepth;
++   float z_max = viewport->maxDepth;
++   if (clip && fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
++      float z_sign = z_min <= z_max ? 1.0f : -1.0f;
++
++      float z_center = 0.5f * (z_max + z_min);
++      /* Bump offset off-center if necessary, to not go out of range */
++      z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
++                       1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
++
++      z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++      z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++   }
++
++   if (vp->depth_clip_negative_one_to_one) {
++      *scale = 0.5f * (z_max - z_min);
++      *offset = 0.5f * (z_min + z_max);
++   } else {
++      *scale = z_max - z_min;
++      *offset = z_min;
++   }
++}
++
++/* What the transform does to the ends of the clip volume. We need the very same
++ * rounding, so that they aren't clipped.
++ */
++static inline void
++panvk_transformed_depth_range(const struct vk_viewport_state *vp, float scale,
++                              float offset, float *z_min, float *z_max)
++{
++   const float a = vp->depth_clip_negative_one_to_one ? offset - scale : offset;
++   const float b = offset + scale;
++
++   *z_min = MIN2(a, b);
++   *z_max = MAX2(a, b);
++}
++
+ static inline void
+ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+                   const struct vk_viewport_state *vp,
++                  const struct vk_rasterization_state *rs,
+                   float *z_min, float *z_max)
+ {
+    if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+@@ -375,19 +446,18 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+       *z_min = 1.0f;
+       *z_max = 0.0f;
+       for (unsigned i = 0; i < vp->viewport_count; i++) {
+-         const VkViewport *viewport = &vp->viewports[i];
+-         *z_min = MIN3(*z_min, viewport->minDepth, viewport->maxDepth);
+-         *z_max = MAX3(*z_max, viewport->minDepth, viewport->maxDepth);
++         float scale, offset, near, far;
++         panvk_viewport_depth_transform(vp, i, rs, &scale, &offset);
++         panvk_transformed_depth_range(vp, scale, offset, &near, &far);
++         *z_min = MIN2(*z_min, near);
++         *z_max = MAX2(*z_max, far);
+       }
+       return;
+    }
+ 
+-   float a = vp->depth_clip_negative_one_to_one ?
+-      state->sysvals.viewport.offset.z - state->sysvals.viewport.scale.z :
+-      state->sysvals.viewport.offset.z;
+-   float b = state->sysvals.viewport.offset.z + state->sysvals.viewport.scale.z;
+-   *z_min = MIN2(a, b);
+-   *z_max = MAX2(a, b);
++   panvk_transformed_depth_range(vp, state->sysvals.viewport.scale.z,
++                                 state->sysvals.viewport.offset.z, z_min,
++                                 z_max);
+ }
+ 
+ static inline uint32_t
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 533383fb..63914f23 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -852,11 +852,6 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+       set_gfx_sysval(cmdbuf, dirty_sysvals, iam[i], iam[i]);
+ }
+ 
+-/* This value has been selected to get
+- * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
+- */
+-#define MIN_DEPTH_CLIP_RANGE 37.7E-06f
+-
+ static void
+ fill_viewport_entry(const struct vk_viewport_state *vp,
+                     const struct vk_rasterization_state *rs, unsigned i,
+@@ -865,46 +860,24 @@ fill_viewport_entry(const struct vk_viewport_state *vp,
+    const VkViewport *viewport = &vp->viewports[i];
+    const bool clip = vk_rasterization_state_depth_clip_enable(rs);
+ 
+-   /* Doing the viewport transform in the vertex shader and then depth
+-    * clipping with the viewport depth range gets a similar result to
+-    * clipping in clip-space, but loses precision when the viewport depth
+-    * range is very small. When minDepth == maxDepth, this completely
+-    * flattens the clip-space depth and results in never clipping.
+-    *
+-    * To work around this, set a lower limit on depth range when clipping is
+-    * enabled. This results in slightly incorrect fragment depth values, and
+-    * doesn't help with the precision loss, but at least clipping isn't
+-    * completely broken.
+-    */
+-   float z_min = viewport->minDepth;
+-   float z_max = viewport->maxDepth;
+-   if (clip && fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
+-      float z_sign = z_min <= z_max ? 1.0f : -1.0f;
+-
+-      float z_center = 0.5f * (z_max + z_min);
+-      /* Bump offset off-center if necessary, to not go out of range */
+-      z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
+-                       1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
+-
+-      z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-      z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-   }
++   float z_scale, z_offset, z_min, z_max;
++   panvk_viewport_depth_transform(vp, i, rs, &z_scale, &z_offset);
++   panvk_transformed_depth_range(vp, z_scale, z_offset, &z_min, &z_max);
+ 
+    *entry = (struct panvk_viewport_entry){
+-      /* Defined as (px/2, py/2, pz) at the start of section 24.5 ("Controlling
++      /* See panvk_viewport_depth_transform() for the depth.
++       *
++       * Defined as (px/2, py/2, pz) at the start of section 24.5 ("Controlling
+        * the Viewport") of the Vulkan spec. At the end of the section, the spec
+        * defines:
+        *
+        * px = width
+        * py = height
+-       * pz = maxDepth - minDepth         if negativeOneToOne is false
+-       * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
+        */
+       .scale = {
+          0.5f * viewport->width,
+          0.5f * viewport->height,
+-         vp->depth_clip_negative_one_to_one ? 0.5f * (z_max - z_min)
+-                                            : z_max - z_min,
++         z_scale,
+       },
+ 
+       /* Defined as (ox, oy, oz) at the start of section 24.5 ("Controlling the
+@@ -913,21 +886,19 @@ fill_viewport_entry(const struct vk_viewport_state *vp,
+        *
+        * ox = x + width/2
+        * oy = y + height/2
+-       * oz = minDepth                    if negativeOneToOne is false
+-       * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
+        */
+       .offset = {
+          0.5f * viewport->width + viewport->x,
+          0.5f * viewport->height + viewport->y,
+-         vp->depth_clip_negative_one_to_one ? 0.5f * (z_min + z_max) : z_min,
++         z_offset,
+       },
+ 
+       /* The hardware clamps to the union of all ranges, there's nothing to do
+        * if we aren't clipping.
+        */
+       .depth_range = {
+-         clip ? MIN2(z_min, z_max) : -INFINITY,
+-         clip ? MAX2(z_min, z_max) : INFINITY,
++         clip ? z_min : -INFINITY,
++         clip ? z_max : INFINITY,
+       },
+    };
+ 
+@@ -949,6 +920,7 @@ get_viewport_table(struct panvk_cmd_buffer *cmdbuf)
+        !dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) &&
+        !dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) &&
+        !dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE) &&
+        !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) &&
+        !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE))
+       return current;
+@@ -963,7 +935,8 @@ get_viewport_table(struct panvk_cmd_buffer *cmdbuf)
+    /* The hardware already clips to the union of all depth ranges. It does it
+     * before applying depth bias, so leave it alone if that's all there is to do.
+     */
+-   bool same_depth_range = true;
++   bool same_depth_range =
++      dyns->vp.depth_clamp_mode != VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+    for (unsigned i = 1; i < dyns->vp.viewport_count; i++) {
+       same_depth_range &=
+          entries[i].depth_range[0] == entries[0].depth_range[0] &&
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index c315f03a..5f64f7fd 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1134,18 +1134,25 @@ panvk_lower_nir_io(nir_shader *nir)
+ static void
+ panvk_analyze_earlyzs(struct panvk_shader_variant *shader)
+ {
+-   struct pan_shader_info info = shader->info;
++   struct pan_shader_info info;
+ 
+    /* Clipping comes before any test. If the application wants early tests, they
+-    * still have to decide whether the shader runs, but what it discards can't
+-    * update depth and stencil. Early tests also mean that the shader has no say
+-    * in the values.
++    * still have to decide whether the shader runs, but what we discard can't
++    * update depth and stencil. There's a single coverage mask, so that's also
++    * the case for what the application discards.
+     */
+-   if (shader->fs.discards_clipped && info.fs.early_fragment_tests) {
++   if (shader->fs.discards_clipped && shader->info.fs.early_fragment_tests) {
++      /* Early tests also mean that the shader has no say in the values, and the
++       * compiler has already dropped those writes.
++       */
++      shader->info.fs.writes_depth = false;
++      shader->info.fs.writes_stencil = false;
++
++      info = shader->info;
+       info.fs.early_fragment_tests = false;
+-      info.fs.writes_depth = false;
+-      info.fs.writes_stencil = false;
+       info.writes_global = false;
++   } else {
++      info = shader->info;
+    }
+ 
+    shader->fs.earlyzs_lut = pan_earlyzs_analyze(&info, PAN_ARCH);
+@@ -1903,8 +1910,9 @@ panvk_compile_shader(struct panvk_device *dev,
+                .allowed_per_view_outputs = ~0
+             };
+ 
+-            /* Shaders that write to memory do it once per view, as if each
+-             * view had its own invocation.
++            /* Shaders that write to memory do it for every view, as if each one
++             * had its own invocations. They still run speculatively, since what
++             * PANVK_EMULATE_VERTEX_STORES needs doesn't work with multiview.
+              */
+             NIR_PASS(_, nir, nir_lower_multiview, options);
+ 
