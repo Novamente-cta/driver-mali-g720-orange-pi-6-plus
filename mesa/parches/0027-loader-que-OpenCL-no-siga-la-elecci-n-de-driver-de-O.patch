@@ -1,0 +1,128 @@
+From 433073fb82c8c2cad25eae179e6046113814d44b Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:45:21 +0000
+Subject: [PATCH] =?UTF-8?q?loader:=20que=20OpenCL=20no=20siga=20la=20elecc?=
+ =?UTF-8?q?i=C3=B3n=20de=20driver=20de=20OpenGL?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+La opción dri_driver elige el driver de OpenGL de un programa. Rusticl la
+seguía al enumerar: con Zink elegido encontraba dos veces Zink y ninguna vez
+Panfrost, y se quedaba sin dispositivos.
+---
+ .../auxiliary/pipe-loader/pipe_loader_drm.c   |  9 ++++---
+ src/loader/loader.c                           | 27 +++++++++++++++----
+ src/loader/loader.h                           |  3 +++
+ 3 files changed, 31 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index 075e5020..7de158a0 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -117,7 +117,8 @@ get_nctx_caps(int fd, struct virgl_renderer_capset_drm *caps)
+ }
+ 
+ static bool
+-pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zink)
++pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zink,
++                               bool enumerating)
+ {
+    struct pipe_loader_drm_device *ddev = CALLOC_STRUCT(pipe_loader_drm_device);
+    int vendor_id, chip_id;
+@@ -137,6 +138,8 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
+ 
+    if (zink)
+       ddev->base.driver_name = strdup("zink");
++   else if (enumerating)
++      ddev->base.driver_name = loader_get_native_driver_for_fd(fd);
+    else
+       ddev->base.driver_name = loader_get_driver_for_fd(fd);
+    if (!ddev->base.driver_name)
+@@ -204,7 +207,7 @@ pipe_loader_drm_probe_fd(struct pipe_loader_device **dev, int fd, bool zink)
+    if (fd < 0 || (new_fd = os_dupfd_cloexec(fd)) < 0)
+      return false;
+ 
+-   ret = pipe_loader_drm_probe_fd_nodup(dev, new_fd, zink);
++   ret = pipe_loader_drm_probe_fd_nodup(dev, new_fd, zink, false);
+    if (!ret)
+       close(new_fd);
+ 
+@@ -233,7 +236,7 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool
+       if (fd < 0)
+          continue;
+ 
+-      if (!pipe_loader_drm_probe_fd_nodup(&dev, fd, zink)) {
++      if (!pipe_loader_drm_probe_fd_nodup(&dev, fd, zink, true)) {
+          close(fd);
+          continue;
+       }
+diff --git a/src/loader/loader.c b/src/loader/loader.c
+index babf20a5..af803ca6 100644
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -802,8 +802,8 @@ out:
+    return driver;
+ }
+ 
+-char *
+-loader_get_driver_for_fd(int fd)
++static char *
++get_driver_for_fd(int fd, bool use_dri_config)
+ {
+    char *driver;
+ 
+@@ -819,9 +819,11 @@ loader_get_driver_for_fd(int fd)
+    }
+ 
+ #if defined(USE_DRICONF)
+-   driver = loader_get_dri_config_driver(fd);
+-   if (driver)
+-      return driver;
++   if (use_dri_config) {
++      driver = loader_get_dri_config_driver(fd);
++      if (driver)
++         return driver;
++   }
+ #endif
+ 
+    driver = loader_get_pci_driver(fd);
+@@ -831,6 +833,21 @@ loader_get_driver_for_fd(int fd)
+    return driver;
+ }
+ 
++char *
++loader_get_driver_for_fd(int fd)
++{
++   return get_driver_for_fd(fd, true);
++}
++
++/* The dri_driver option picks the OpenGL driver of an application. Compute
++ * frontends enumerate every driver of a device and must not follow it.
++ */
++char *
++loader_get_native_driver_for_fd(int fd)
++{
++   return get_driver_for_fd(fd, false);
++}
++
+ void
+ loader_set_logger(loader_logger *logger)
+ {
+diff --git a/src/loader/loader.h b/src/loader/loader.h
+index a7a795c9..24647462 100644
+--- a/src/loader/loader.h
++++ b/src/loader/loader.h
+@@ -66,6 +66,9 @@ loader_get_pci_id_for_fd(int fd, int *vendor_id, int *chip_id);
+ char *
+ loader_get_driver_for_fd(int fd);
+ 
++char *
++loader_get_native_driver_for_fd(int fd);
++
+ void *
+ loader_open_driver_lib(const char *driver_name,
+                        const char *lib_suffix,
+-- 
+2.43.0
+
