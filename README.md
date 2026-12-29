@@ -33,7 +33,7 @@ el único driver libre de OpenGL para ella. Lo que necesite más que OpenGL 3.1 
    reset del chip y la sesión sigue.
 4. **La caché L2 de la GPU estaba anulada.** Se activa, y se evita la caché del sistema, que las pantallas no ven.
 5. **Dos niveles de frecuencia no eran frecuencias.** 72 y 216 MHz codifican cuántos núcleos encender. Se descartan.
-6. **Faltaban 30 correcciones** de Panthor ya aceptadas en el kernel oficial.
+6. **Faltaban 31 correcciones** de Panthor ya aceptadas en el kernel oficial.
 
 El detalle y la evidencia están en [docs/diagnostico.md](docs/diagnostico.md).
 

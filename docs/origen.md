@@ -39,8 +39,9 @@ Portadas a 6.19 desde el árbol principal de Linux, en este orden:
 | `a431d4ec5d9` | Boris Brezillon | Fully disable the AS even if it's going to be |
 | `ec86c43dcff` | Osama Abdelkader | validate userspace queue count against initialized firmware slot count |
 | `8e7460eac78` | Adrián Larumbe | Support partial unmaps of huge pages |
+| `8867262d993` | Adrián Larumbe | Extend VM locked region for remap case to be a superset |
 
-La detección de páginas grandes del último sigue los segmentos de memoria, como `b90f0094937`, para todos los búferes.
+La detección de páginas grandes de `8e7460eac78` sigue los segmentos de memoria, como `b90f0094937`, para todos los búferes.
 
 ## Integración de Sky1
 

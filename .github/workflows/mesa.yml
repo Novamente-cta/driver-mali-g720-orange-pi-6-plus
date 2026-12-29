@@ -1,31 +1,19 @@
-name: Compilar
+name: Mesa
 
 on:
   push:
     branches: [main]
-    paths: ["kernel/**", "mesa/**", "scripts/**", "pruebas/**", ".github/workflows/**"]
-  pull_request:
+    paths: ["mesa/**", ".github/workflows/mesa.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: compilar-${{ github.ref }}
+  group: mesa-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  scripts:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Revisar los scripts
-        run: shellcheck -x scripts/*.sh pruebas/*.sh mesa/*.sh
-      - name: La versión del módulo y la de DKMS coinciden
-        run: |
-          dkms=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' kernel/dkms.conf)
-          grep -F "PANTHOR_SKY1_VERSION" kernel/panthor_sky1.h | grep -F "\"${dkms}\""
-
   mesa:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
