@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Lo ejecuta systemd, sólo en el arranque con el driver nuevo.
 #
-#   activar   carga el módulo nuevo y superpone Mesa, sin escribir en el sistema
-#   apagar    si la GPU terminó sana y se eligió mantener, arma el próximo arranque
+#   activar      carga el módulo nuevo y superpone Mesa, sin escribir en el sistema
+#   frecuencia   aplica el rango elegido, cuando udev ya terminó con la GPU
+#   apagar       si la GPU terminó sana y se eligió mantener, arma el próximo arranque
 set -euo pipefail
 
 # shellcheck source=scripts/comun.sh
@@ -54,11 +55,15 @@ activar)
 	# Sin el módulo nuevo tampoco se cambia Mesa: queda todo como estaba.
 	! cargar_modulo || superponer_mesa
 	;;
+frecuencia)
+	# Sin el módulo nuevo se respeta lo que haya puesto el sistema.
+	[[ ! -r /sys/module/panthor/version ]] || aplicar_frecuencia
+	;;
 apagar)
 	if [[ -f ${ESTADO}/mantener ]] && nodo_gpu >/dev/null; then
 		grub-reboot "${NOMBRE}-nuevo"
 		sync /boot/grub/grubenv
 	fi
 	;;
-*) falla "uso: $0 activar|apagar" ;;
+*) falla "uso: $0 activar|frecuencia|apagar" ;;
 esac

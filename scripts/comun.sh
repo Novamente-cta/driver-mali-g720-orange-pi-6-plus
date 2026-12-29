@@ -9,9 +9,12 @@ readonly MESA="${BIBLIOTECA}/mesa"
 # Una Mesa nueva espera acá hasta el próximo arranque: cambiarla con programas abiertos mezclaría versiones.
 readonly MESA_EN_ESPERA="${BIBLIOTECA}/mesa.en-espera"
 readonly OPCIONES="${ESTADO}/opciones"
+# Mínimo y máximo en Hz. Sólo se aplica en el arranque nuevo: el original queda con lo que tenga el sistema.
+readonly FRECUENCIA="${ESTADO}/frecuencia"
 readonly ENTRADA_GRUB="/boot/grub/custom.cfg"
 readonly MARCA_ARRANQUE="mali_g720=nuevo"
 readonly GPU="/sys/devices/platform/soc@0/15000000.gpu"
+readonly DEVFREQ="${GPU}/devfreq/15000000.gpu"
 readonly SISTEMA="/usr/lib/aarch64-linux-gnu"
 KERNEL=$(uname -r)
 readonly KERNEL
@@ -35,4 +38,14 @@ nodo_gpu() {
 		return 0
 	done
 	return 1
+}
+
+# Aplica el rango elegido. Primero el mínimo más bajo: el kernel rechaza un mínimo mayor que el máximo.
+aplicar_frecuencia() {
+	local minimo maximo
+	[[ -s ${FRECUENCIA} ]] || return 0
+	read -r minimo maximo <"${FRECUENCIA}"
+	echo 0 >"${DEVFREQ}/min_freq"
+	echo "${maximo}" >"${DEVFREQ}/max_freq"
+	echo "${minimo}" >"${DEVFREQ}/min_freq"
 }

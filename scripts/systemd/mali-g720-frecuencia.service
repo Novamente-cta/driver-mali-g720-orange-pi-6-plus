@@ -1,0 +1,16 @@
+[Unit]
+Description=Frecuencia de la Mali-G720 con el driver nuevo
+ConditionKernelCommandLine=mali_g720=nuevo
+ConditionPathExists=/var/lib/mali-g720/frecuencia
+# Después de udev: si el sistema fija otro rango con una regla, vale sólo para el driver original.
+After=mali-g720.service systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/udevadm settle --timeout=10
+ExecStart=/usr/local/lib/mali-g720/arranque.sh frecuencia
+
+[Install]
+WantedBy=multi-user.target

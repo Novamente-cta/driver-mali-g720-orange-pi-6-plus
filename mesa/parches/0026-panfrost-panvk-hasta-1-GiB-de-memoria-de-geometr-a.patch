@@ -1,0 +1,53 @@
+From 623b11f25ef814f562d505af5b9021dcbc38024a Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:33:19 +0000
+Subject: [PATCH 26/27] =?UTF-8?q?panfrost,=20panvk:=20hasta=201=20GiB=20de?=
+ =?UTF-8?q?=20memoria=20de=20geometr=C3=ADa?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Con 128 MiB, una escena de 5 millones de vértices y 4 muestras por punto
+llena la memoria y obliga a dibujar por partes. En la Mali-G720 eso falla
+una de cada tantas veces, con cualquiera de los dos drivers: el fragmento
+lee una lista de polígonos que no es válida y el contexto se pierde.
+
+Es una contención: aleja el límite, no corrige el dibujo por partes. La
+memoria se pide de a 2 MiB y sólo cuando hace falta.
+---
+ src/gallium/drivers/panfrost/driinfo_panfrost.h | 2 +-
+ src/panfrost/vulkan/panvk_physical_device.c     | 5 ++++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/driinfo_panfrost.h b/src/gallium/drivers/panfrost/driinfo_panfrost.h
+index 1a4e8258..fbed531b 100644
+--- a/src/gallium/drivers/panfrost/driinfo_panfrost.h
++++ b/src/gallium/drivers/panfrost/driinfo_panfrost.h
+@@ -18,7 +18,7 @@ DRI_CONF_SECTION_PERFORMANCE
+    /* 64 x 2M = 128M, which matches the tiler_heap BO allocated in
+     * panfrost_open_device() for pre-v10 HW.
+     */
+-   DRI_CONF_OPT_I(pan_csf_max_chunks, 64, 1, 65535, "CSF Tiler Max Chunks")
++   DRI_CONF_OPT_I(pan_csf_max_chunks, 512, 1, 65535, "CSF Tiler Max Chunks")
+ DRI_CONF_SECTION_END
+ 
+ DRI_CONF_SECTION_MISCELLANEOUS
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index d8a60472..84d89567 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -456,7 +456,10 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       /* XXX: Make dri options for thoses */
+       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
+       device->csf.tiler.initial_chunks = 5;
+-      device->csf.tiler.max_chunks = 64;
++      /* Up to 1 GiB, allocated on demand. Incremental rendering is the
++       * fallback when the heap is full, and on G720 it faults now and then.
++       */
++      device->csf.tiler.max_chunks = 512;
+    }
+ 
+    if (arch != 10)
+-- 
+2.43.0
+

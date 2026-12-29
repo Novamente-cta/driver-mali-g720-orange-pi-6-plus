@@ -5,6 +5,7 @@
 #   sudo mali-g720 actualizar <carpeta>          cambia la Mesa a partir del próximo arranque
 #   sudo mali-g720 probar                        lo usa sólo en el próximo arranque
 #   sudo mali-g720 mantener                      lo sigue usando mientras funcione
+#   sudo mali-g720 frecuencia <mín> <máx>        rango en MHz con el driver nuevo; sin números, el del sistema
 #   sudo mali-g720 volver                        el próximo arranque es el original
 #   sudo mali-g720 verificar                     comprueba que lo original no cambió
 #   sudo mali-g720 estado                        qué está en uso, frecuencia y caídas
@@ -15,8 +16,9 @@ AQUI=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/comun.sh
 source "${AQUI}/comun.sh"
 readonly MANIFIESTO="${ESTADO}/originales.sha256"
+readonly SERVICIOS=("${NOMBRE}.service" "${NOMBRE}-frecuencia.service")
 
-uso() { sed -n '2,11s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+uso() { sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 preparado() { [[ -f ${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko && -f ${ENTRADA_GRUB} ]]; }
 propia() { [[ ! -e $1 ]] || grep -q "${NOMBRE}" "$1"; }
 
@@ -73,11 +75,18 @@ instalar_scripts() {
 	install -m 0755 "${AQUI}"/{arranque.sh,mali-g720} "${BIBLIOTECA}/"
 }
 
+instalar_servicios() {
+	install -m 0644 "${AQUI}"/systemd/*.service /etc/systemd/system/
+	systemctl daemon-reload
+	systemctl enable --quiet "${SERVICIOS[@]}"
+}
+
 actualizar() {
 	preparado || falla "primero corré «preparar»"
 	[[ ${AQUI} != "${BIBLIOTECA}" ]] || falla "corré scripts/mali-g720 desde el repositorio"
 	copiar_mesa "${1:?falta la carpeta de Mesa}" "${MESA_EN_ESPERA}"
 	instalar_scripts
+	instalar_servicios
 	verificar
 	echo "La Mesa nueva se empieza a usar en el próximo arranque con el driver nuevo."
 }
@@ -101,9 +110,7 @@ preparar() {
 	[[ -z ${mesa} ]] || copiar_mesa "${mesa}" "${MESA}"
 	instalar_scripts
 	ln -sfn "${BIBLIOTECA}/mali-g720" /usr/local/sbin/mali-g720
-	install -m 0644 "${AQUI}/systemd/mali-g720.service" /etc/systemd/system/
-	systemctl daemon-reload
-	systemctl enable --quiet mali-g720.service
+	instalar_servicios
 	echo "${entrada}" >"${ENTRADA_GRUB}"
 
 	verificar
@@ -125,6 +132,25 @@ mantener() {
 	echo "Se sigue usando mientras cada sesión termine bien. Después de un cuelgue vuelve al original."
 }
 
+frecuencia() {
+	local valor disponibles
+	if (($# == 0)); then
+		rm -f "${FRECUENCIA}"
+		echo "Desde el próximo arranque se usa el rango del sistema."
+		return 0
+	fi
+	[[ $# -eq 2 && $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ ]] || falla "uso: mali-g720 frecuencia <mín> <máx>, en MHz"
+	(($1 <= $2)) || falla "el mínimo no puede ser mayor que el máximo"
+	arranque_nuevo && [[ -r /sys/module/panthor/version ]] || falla "sólo se cambia con el driver nuevo en uso"
+	disponibles=$(<"${DEVFREQ}/available_frequencies")
+	for valor in "$@"; do
+		[[ " ${disponibles} " == *" ${valor}000000 "* ]] || falla "${valor} MHz no está entre: ${disponibles//000000/}"
+	done
+	echo "${1}000000 ${2}000000" >"${FRECUENCIA}"
+	aplicar_frecuencia
+	echo "De $1 a $2 MHz, también en los próximos arranques con el driver nuevo."
+}
+
 volver() {
 	rm -f "${ESTADO}/mantener"
 	grub-editenv - unset next_entry
@@ -135,9 +161,9 @@ quitar() {
 	arranque_nuevo && falla "está en uso: corré «volver», reiniciá y repetí"
 	(verificar) || aviso "se quita igual: este driver no escribe en esos archivos"
 	volver
-	systemctl disable --quiet mali-g720.service
+	systemctl disable --quiet "${SERVICIOS[@]}"
 	propia "${ENTRADA_GRUB}" && rm -f "${ENTRADA_GRUB}"
-	rm -f /etc/systemd/system/mali-g720.service /usr/local/sbin/mali-g720
+	rm -f "${SERVICIOS[@]/#//etc/systemd/system/}" /usr/local/sbin/mali-g720
 	systemctl daemon-reload
 	rm -rf "${BIBLIOTECA}" "${ESTADO}"
 	echo "Quitado."
@@ -147,7 +173,7 @@ fila() { printf '%-26s %s\n' "$1" "$2"; }
 mhz() { echo "$(($(<"$1") / 1000000)) MHz"; }
 
 estado() {
-	local devfreq="${GPU}/devfreq/15000000.gpu" registro parametro proximo=original
+	local registro parametro proximo=original
 	if [[ -r /sys/module/panthor/version ]]; then
 		fila "Módulo" "nuevo, versión $(</sys/module/panthor/version)"
 	else
@@ -169,8 +195,8 @@ estado() {
 	[[ ! -d ${MESA_EN_ESPERA} ]] || fila "En espera" "otra Mesa, para el próximo arranque nuevo"
 	fila "Mantener" "$([[ -f ${ESTADO}/mantener ]] && echo sí || echo no)"
 	nodo_gpu >/dev/null || falla "la GPU no está disponible: el driver la retiró"
-	fila "Frecuencia pedida" "$(mhz "${devfreq}/cur_freq")"
-	fila "Rango permitido" "$(mhz "${devfreq}/min_freq") a $(mhz "${devfreq}/max_freq")"
+	fila "Frecuencia pedida" "$(mhz "${DEVFREQ}/cur_freq")"
+	fila "Rango permitido" "$(mhz "${DEVFREQ}/min_freq") a $(mhz "${DEVFREQ}/max_freq")"
 	[[ ! -f ${AQUI}/../pruebas/nivel_real.py ]] ||
 		fila "Frecuencia real" "$(python3 -I "${AQUI}/../pruebas/nivel_real.py")"
 	for parametro in /sys/module/panthor/parameters/sky1_*; do
@@ -184,7 +210,7 @@ estado() {
 orden=${1:-}
 shift || true
 case ${orden} in
-preparar | actualizar | probar | mantener | volver | verificar | estado | quitar)
+preparar | actualizar | probar | mantener | frecuencia | volver | verificar | estado | quitar)
 	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
 	"${orden}" "$@"
 	;;

@@ -45,6 +45,8 @@ opciones=(
 	'-Dplatforms=x11,wayland' -Dglvnd=enabled -Dglx=dri -Degl=enabled -Dgbm=enabled
 	# Sin esto libgbm busca en /usr/lib/gbm, que en Ubuntu no existe, y el escritorio queda en la CPU.
 	"-Dgbm-backends-path=${DESTINO}/gbm"
+	# Lee su propia configuración (drirc.d). La del sistema es de la Mesa original, y no se toca.
+	"-Ddatadir=${DESTINO}"
 	# llvmpipe es el respaldo por CPU de las ventanas, como en la Mesa del sistema.
 	'-Dgallium-drivers=panfrost,zink,llvmpipe' -Dvulkan-drivers=panfrost
 	-Dgallium-rusticl=true -Dgallium-rusticl-enable-drivers=panfrost
@@ -61,7 +63,7 @@ cp "${raiz}"/libgallium-*.so "${raiz}/libvulkan_panfrost.so" "${salida}/"
 cp -P "${raiz}"/libEGL_mesa.so.0* "${raiz}"/libGLX_mesa.so.0* "${raiz}"/libgbm.so.1* \
 	"${raiz}"/libRusticlOpenCL.so.1* "${salida}/"
 cp "${raiz}/gbm/dri_gbm.so" "${salida}/gbm/"
-cp "${trabajo}"/raiz/usr/share/drirc.d/*.conf "${salida}/drirc.d/"
+cp "${trabajo}/raiz${DESTINO}"/drirc.d/*.conf "${repositorio}"/mesa/drirc/*.conf "${salida}/drirc.d/"
 find "${salida}" -type f -name '*.so*' -exec strip --strip-unneeded {} +
 
 # Todo lo que necesitan tiene que resolverse en un Ubuntu 26.04 con sus bibliotecas.
@@ -69,6 +71,12 @@ faltan=$(find "${salida}" -type f -name '*.so*' -exec env LD_LIBRARY_PATH="${sal
 [[ -z ${faltan} ]] || { echo "ERROR: dependencias sin resolver:" >&2; echo "${faltan}" >&2; exit 1; }
 
 grep -qF "${DESTINO}/gbm" "${salida}/libgbm.so.1" || { echo "ERROR: libgbm no busca en ${DESTINO}/gbm" >&2; exit 1; }
+for biblioteca in "${salida}"/libgallium-*.so "${salida}/libvulkan_panfrost.so"; do
+	grep -qF "${DESTINO}/drirc.d" "${biblioteca}" || {
+		echo "ERROR: ${biblioteca##*/} no lee ${DESTINO}/drirc.d" >&2
+		exit 1
+	}
+done
 
 cd "${salida}"
 echo "Mesa ${BASE} con $(find "${repositorio}/mesa/parches" -name '*.patch' | wc -l) parches" >VERSION

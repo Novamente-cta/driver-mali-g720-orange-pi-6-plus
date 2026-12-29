@@ -43,6 +43,9 @@ readonly M="${R}/usr/lib/modules/${K}"
 readonly L="${R}/usr/lib/aarch64-linux-gnu"
 mkdir -p "${M}"/{build,kernel} "${R}/sys/module/panthor" \
 	"${R}/sys/devices/platform/soc@0/15000000.gpu/drm/card9" "${R}/mesa/gbm"
+readonly D="${R}/sys/devices/platform/soc@0/15000000.gpu/devfreq/15000000.gpu"
+mkdir -p "${D}"
+echo "350000000 600000000 800000000 1000000000" >"${D}/available_frequencies"
 touch "${R}/dev/dri/card9" "${R}/etc/default/grub" "${R}/boot/grub/grubenv"
 for a in kernel/panthor.ko modules.dep modules.alias; do echo "original $a" >"${M}/${a}"; done
 bibliotecas=(libEGL_mesa.so.0.0.0 libGLX_mesa.so.0.0.0 libgbm.so.1.0.0 gbm/dri_gbm.so
@@ -102,6 +105,12 @@ exigir "el próximo es el original" proximo original
 
 echo 1.0.0 >"${R}/sys/module/panthor/version"
 exigir "mantener se acepta con el driver nuevo" mali mantener
+exigir_falla "frecuencia rechaza un nivel que no existe" mali frecuencia 600 999
+exigir "frecuencia acepta un rango válido" mali frecuencia 600 1000
+exigir "y lo aplica" test "$(cat "${D}/min_freq" "${D}/max_freq" | xargs)" == "600000000 1000000000"
+echo 600000000 >"${D}/max_freq"
+exigir "se vuelve a aplicar al arrancar" arranque frecuencia
+exigir "con el máximo elegido" grep -qx 1000000000 "${D}/max_freq"
 exigir "apagado ordenado" arranque apagar
 exigir "mantener rearma el nuevo" proximo mali-g720-nuevo
 reiniciar
