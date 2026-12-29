@@ -724,6 +724,10 @@ int main(int argc, char **argv)
 {
 	/* La diferencia de borde que se admite, en píxeles de los 16384 de cada capa */
 	const int PERMITIDOS = 24;
+	/* Vulkan deja elegir por qué píxeles pasa una línea, y ahí también cambia el color: se admite uno
+	 * de cada tantos de los dibujados.
+	 */
+	const int LINEA_UNO_CADA = 100;
 	const char *texto = "Mali";
 	int primero = 1;
 
@@ -764,9 +768,12 @@ int main(int argc, char **argv)
 		correr(&probado, c, &a);
 
 		const int distintos = fmax(sin_pareja(a.imagen, b.imagen), sin_pareja(b.imagen, a.imagen));
+		const int permitidos = c->poligono == VK_POLYGON_MODE_LINE
+					       ? fmax(PERMITIDOS, dibujados(b.imagen) / LINEA_UNO_CADA)
+					       : PERMITIDOS;
 		const bool datos = !c->compara_datos || mismos_datos(&a, &b);
 		const bool vacio = c->condicion != 1 && dibujados(b.imagen) == 0;
-		const bool bien = distintos <= PERMITIDOS && datos && !vacio;
+		const bool bien = distintos <= permitidos && datos && !vacio;
 		printf("%s  %5d y %5d píxeles, %d distintos%s%s\n", bien ? "BIEN" : "MAL ", dibujados(a.imagen),
 		       dibujados(b.imagen), distintos, datos ? "" : ", memoria distinta",
 		       vacio ? ", la referencia no dibujó nada" : "");

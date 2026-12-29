@@ -7,16 +7,22 @@
 Los casos de `pruebas/vulkan`, de a uno, sin instalar nada (`pruebas/sin_instalar.sh`). La sesión gráfica siguió
 funcionando y no hubo que reiniciar.
 
-| Resultado | Casos | Cuáles |
+| Mesa | Coinciden con la CPU | Qué fallaba |
 | --- | --- | --- |
-| Dibuja igual que la CPU | 33 | Triángulos, geometría directa, recorte, 16 vistas, líneas, puntos, multivista, escrituras |
-| Dibuja bien y la referencia estaba mal | 1 | `multivista-recorte`: llvmpipe ponía las dos vistas en la primera capa |
-| Falla, y usa operaciones atómicas | 20 | Toda la teselación (14), geometría con reinicio o indirecta (4), captura, condición verdadera |
-| Falla por una limitación de este driver | 1 | `lineas-recorte`: faltan las aristas nuevas que crea el recorte |
-| Sin correr | 3 | `recorte-teselado`, `lineas-teselado` y `escribe-teselado`, por la falla de abajo |
+| Con 22 parches | 34 de 55; tres sin correr | Teselación (14), geometría con reinicio o indirecta (4), condición verdadera, captura, `lineas-recorte` |
+| Con 24 parches | **57 de 58** | `lineas-recorte`: faltan las aristas nuevas que crea el recorte. Es una limitación conocida |
 
-`teselado-geometria` terminó en `Unhandled Page fault` y `CS_FATAL`. Perdió su propio dispositivo, sin afectar a los
-demás programas.
+La segunda corrida terminó sin avisos del kernel. Lo que cambió:
+
+- **Teselación y memoria de geometría** (parche 0023): ya no usan operaciones atómicas, que con este módulo no funcionan.
+- **Captura de vértices** (parche 0024): el hardware sombrea vértices de más, y esos escribían sobre los de otras
+  primitivas. No tenía que ver con las atómicas.
+- **`multivista-recorte`**: la GPU dibujaba bien y la referencia no. llvmpipe pone las dos vistas en la primera capa.
+- **Tolerancia de las líneas**: 1 % de los píxeles dibujados, porque Vulkan deja elegir por cuáles pasa. `lineas-teselado`
+  difiere en 34 de 6336, con 35 niveles de color como mucho.
+
+OpenGL por Zink sobre esta GPU, según `eglinfo`: **4.6 core y compatible, y ES 3.2**. Es lo que anuncia; los 58 casos son
+de Vulkan, y OpenGL 4.6 todavía no tiene pruebas propias en la placa.
 
 ### Las operaciones atómicas no funcionan con el módulo original
 
@@ -27,8 +33,8 @@ demás programas.
 | GPU, módulo y Mesa originales | **0** de 1024 | **0** de 1023 | 1 de 1024 |
 | CPU (llvmpipe) | 1024 | 1023 | 1024 |
 
-Los 20 casos reservan memoria o cuentan con atómicas, así que con este módulo no pueden dar bien. Que el módulo nuevo lo
-arregle es lo esperable (ver [diagnóstico](diagnostico.md)), y **falta medirlo**.
+Este driver ya no las necesita, pero **los programas que las usen siguen recibiendo datos equivocados** con el módulo
+original. Que el módulo nuevo lo arregle es lo esperable (ver [diagnóstico](diagnostico.md)), y **falta medirlo**.
 
 ## En simulador (29/12/2026)
 

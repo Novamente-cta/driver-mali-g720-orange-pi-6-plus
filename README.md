@@ -20,8 +20,8 @@ Se usa en lugar del módulo Panthor que trae el kernel, que en esta placa se cue
 | OpenGL | No lo ofrece | 3.1 | 4.6 |
 | OpenCL | 3.0 | 3.0 | 3.0 |
 
-La última columna es lo que anuncia el driver nuevo **en un simulador**. En la GPU real, con el módulo original, dibujan
-bien 34 de 55 casos; 20 de los otros 21 usan operaciones atómicas, que ese módulo rompe. Falta repetirlo con el nuevo.
+En la GPU real, sobre el módulo original, **57 de los 58 dibujos de prueba de Vulkan coinciden con la CPU**, y OpenGL
+anuncia 4.6 y ES 3.2. OpenCL todavía no se probó en la placa, y el módulo nuevo no se cargó.
 OpenGL va por Zink, que lo traduce a Vulkan; por eso alcanza con completar el driver de Vulkan.
 
 La Mali-G720 no tiene hardware para geometría, teselación, planos de recorte, más de una vista por dibujo ni polígonos
