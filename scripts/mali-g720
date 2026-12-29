@@ -120,6 +120,9 @@ preparar() {
 	ln -sfn "${BIBLIOTECA}/mali-g720" /usr/local/sbin/mali-g720
 	instalar_servicios
 	instalar_entrada
+	# Un módulo recién compilado se prueba antes de dejarlo fijo.
+	rm -f "${PROBADO}"
+	elegir original
 
 	verificar
 	echo "Listo y sin activar. Para usarlo una vez: sudo mali-g720 probar"
