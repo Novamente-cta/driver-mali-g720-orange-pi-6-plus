@@ -679,6 +679,25 @@ static bool mismos_datos(const struct resultado *a, const struct resultado *b)
 	return true;
 }
 
+/* Dónde empiezan las diferencias dice más que saber que las hay. */
+static void mostrar_diferencias(const struct resultado *a, const struct resultado *b)
+{
+	const int MAXIMO = 8;
+	int distintas = 0;
+	for (size_t i = 0; i < sizeof(a->datos); i += sizeof(uint32_t)) {
+		if (!memcmp(a->datos + i, b->datos + i, sizeof(uint32_t)))
+			continue;
+		uint32_t enteros[2];
+		float reales[2];
+		memcpy(&enteros[0], a->datos + i, sizeof(uint32_t));
+		memcpy(&enteros[1], b->datos + i, sizeof(uint32_t));
+		memcpy(reales, enteros, sizeof(reales));
+		if (distintas++ < MAXIMO)
+			printf("    byte %zu: %#x (%g) y %#x (%g)\n", i, enteros[0], reales[0], enteros[1], reales[1]);
+	}
+	printf("    %d palabras distintas de %zu\n", distintas, sizeof(a->datos) / sizeof(uint32_t));
+}
+
 static int dibujados(const uint8_t *imagen)
 {
 	int cuenta = 0;
@@ -761,6 +780,8 @@ int main(int argc, char **argv)
 		printf("%s  %5d y %5d píxeles, %d distintos%s%s\n", bien ? "BIEN" : "MAL ", dibujados(a.imagen),
 		       dibujados(b.imagen), distintos, datos ? "" : ", memoria distinta",
 		       vacio ? ", la referencia no dibujó nada" : "");
+		if (!datos)
+			mostrar_diferencias(&a, &b);
 		if (!bien) {
 			guardar(c->nombre, "probado", a.imagen);
 			guardar(c->nombre, "referencia", b.imagen);
