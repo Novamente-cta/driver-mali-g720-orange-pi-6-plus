@@ -147,7 +147,7 @@ fila() { printf '%-26s %s\n' "$1" "$2"; }
 mhz() { echo "$(($(<"$1") / 1000000)) MHz"; }
 
 estado() {
-	local devfreq="${GPU}/devfreq/15000000.gpu" registro parametro
+	local devfreq="${GPU}/devfreq/15000000.gpu" registro parametro proximo=original
 	if [[ -r /sys/module/panthor/version ]]; then
 		fila "Módulo" "nuevo, versión $(</sys/module/panthor/version)"
 	else
@@ -159,7 +159,13 @@ estado() {
 		fila "Mesa" "la del sistema, $(dpkg-query -W -f '${Version}' mesa-libgallium)"
 	fi
 	fila "Preparado" "$(preparado && echo sí || echo no)"
-	fila "Próximo arranque" "$(grub-editenv list | grep -q "^next_entry=${NOMBRE}" && echo nuevo || echo original)"
+	if grub-editenv list | grep -q "^next_entry=${NOMBRE}"; then
+		proximo=nuevo
+	elif arranque_nuevo && [[ -f ${ESTADO}/mantener ]]; then
+		# El servicio lo arma recién al apagar.
+		proximo="nuevo si apagás o reiniciás bien; original después de un cuelgue"
+	fi
+	fila "Próximo arranque" "${proximo}"
 	[[ ! -d ${MESA_EN_ESPERA} ]] || fila "En espera" "otra Mesa, para el próximo arranque nuevo"
 	fila "Mantener" "$([[ -f ${ESTADO}/mantener ]] && echo sí || echo no)"
 	nodo_gpu >/dev/null || falla "la GPU no está disponible: el driver la retiró"

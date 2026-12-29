@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Tue, 2 Jun 2026 21:17:01 -0700
-Subject: [PATCH 13/24] panvk/csf: implement transform feedback vertex streams
+Subject: [PATCH 13/25] panvk/csf: implement transform feedback vertex streams
 
 Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
 Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>

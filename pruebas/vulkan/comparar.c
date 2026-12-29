@@ -111,6 +111,8 @@ static const struct caso CASOS[] = {
 	{"lineas-geometria", "vs", .gs = "gs", .fs = "fs", .poligono = VK_POLYGON_MODE_LINE},
 	{"lineas-teselado", "vs", "tcs", "tes", .fs = "fs", .poligono = VK_POLYGON_MODE_LINE},
 	{"lineas-recorte", "vs_recorte", .fs = "fs", .poligono = VK_POLYGON_MODE_LINE},
+	{"lineas-recorte-teselado", "vs", "tcs", "tes_recorte", .fs = "fs", .poligono = VK_POLYGON_MODE_LINE},
+	{"lineas-recorte-geometria", "vs", .gs = "gs_recorte", .fs = "fs", .poligono = VK_POLYGON_MODE_LINE},
 	{"puntos-poligono", "vs_punto", .fs = "fs", .poligono = VK_POLYGON_MODE_POINT},
 	{"escribe-vertice", "vs_escribe", .fs = "fs", .compara_datos = true},
 	{"escribe-teselado", "vs", "tcs", "tes_escribe", .fs = "fs", .compara_datos = true},

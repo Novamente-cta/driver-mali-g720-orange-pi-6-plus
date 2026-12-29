@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Mon, 26 Jan 2026 13:17:16 -0800
-Subject: [PATCH 08/24] panvk: hook up remaining libpoly shader stages
+Subject: [PATCH 08/25] panvk: hook up remaining libpoly shader stages
 
 Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
 Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>

@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:55:59 +0000
+Subject: [PATCH 25/25] panvk: dibujar las aristas que agrega el recorte
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+En los modos de líneas y puntos, cada distancia de recorte que corta un
+triángulo agrega el segmento donde lo corta. Las distancias de descarte se
+prueban sobre el triángulo entero, porque una arista sola no alcanza.
+---
+ .../vulkan/panvk_vX_nir_lower_polygon_mode.c  | 165 +++++++++++++++++-
+ 1 file changed, 158 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c b/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
+index ed1b0d72..16541920 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
+@@ -8,6 +8,10 @@
+  * Mali only fills polygons. This pass makes geometry shaders output the edges or
+  * the vertices of each triangle instead. The rasterizer never gets to see a
+  * polygon, so we also have to cull here.
++ *
++ * Clip distances cut the polygon, and that adds an edge along each half-space
++ * that goes through it. Fragments outside of the half-spaces are discarded later,
++ * so this only has to output the segment where the triangle meets each one.
+  */
+ 
+ #include "nir_builder.h"
+@@ -17,6 +21,8 @@
+ #include "panvk_shader.h"
+ 
+ #define VERTS_PER_TRIANGLE 3
++#define VERTS_PER_CLIP_EDGE 2
++#define MAX_DISTANCES 8
+ 
+ struct output_slot {
+    /* Components that are written */
+@@ -33,6 +39,9 @@ struct lower_ctx {
+    VkPolygonMode mode;
+    struct output_slot slots[NUM_TOTAL_VARYING_SLOTS];
+ 
++   /* The cull distances follow the clip distances */
++   unsigned clip_count, distance_count;
++
+    /* Vertices since the start of the strip */
+    nir_variable *count;
+ 
+@@ -40,6 +49,17 @@ struct lower_ctx {
+    nir_def *primitive_id;
+ };
+ 
++/* Something to output: a vertex of the triangle, or a point of one of its edges */
++struct polygon_point {
++   unsigned vertex;
++
++   /* If not NULL, how much each vertex contributes, and vertex is ignored */
++   nir_def *weights;
++
++   /* Clip distance that is zero by definition. Ignored without weights */
++   unsigned plane;
++};
++
+ static nir_def *
+ load_slot(nir_builder *b, const struct output_slot *slot, unsigned vertex,
+           unsigned comp)
+@@ -49,6 +69,59 @@ load_slot(nir_builder *b, const struct output_slot *slot, unsigned vertex,
+              : nir_imm_float(b, comp == 3 ? 1.0 : 0.0);
+ }
+ 
++static nir_def *
++load_distance(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex,
++              unsigned distance)
++{
++   const struct output_slot *slot =
++      &ctx->slots[VARYING_SLOT_CLIP_DIST0 + distance / 4];
++
++   return slot->vars[vertex][distance % 4]
++             ? nir_f2f32(b, nir_load_var(b, slot->vars[vertex][distance % 4]))
++             : nir_imm_float(b, 0.0);
++}
++
++/* Index of a component among the clip and cull distances, or -1 */
++static int
++distance_index(const struct lower_ctx *ctx, const struct output_slot *slot,
++               unsigned comp)
++{
++   const int index = (slot - ctx->slots - VARYING_SLOT_CLIP_DIST0) * 4 + comp;
++
++   return index >= 0 && index < ctx->distance_count ? index : -1;
++}
++
++static nir_def *
++load_point(nir_builder *b, const struct lower_ctx *ctx,
++           const struct output_slot *slot, struct polygon_point point,
++           unsigned comp)
++{
++   const int distance = distance_index(ctx, slot, comp);
++   nir_def *value;
++
++   if (point.weights) {
++      if (distance == point.plane)
++         return nir_imm_floatN_t(b, 0.0, load_slot(b, slot, 0, comp)->bit_size);
++
++      value = NULL;
++      for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++) {
++         nir_def *in = load_slot(b, slot, v, comp);
++         nir_def *weight =
++            nir_f2fN(b, nir_channel(b, point.weights, v), in->bit_size);
++         nir_def *part = nir_fmul(b, in, weight);
++         value = value ? nir_fadd(b, value, part) : part;
++      }
++   } else {
++      value = load_slot(b, slot, point.vertex, comp);
++   }
++
++   /* The whole triangle was already tested, a single edge can't be culled */
++   if (distance >= (int)ctx->clip_count)
++      value = nir_fabs(b, value);
++
++   return value;
++}
++
+ static bool
+ capture_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -111,13 +184,26 @@ is_culled(nir_builder *b, const struct lower_ctx *ctx, nir_def *odd)
+    nir_def *front = nir_bcsel(b, ccw, nir_flt_imm(b, area, 0.0),
+                               nir_fgt_imm(b, area, 0.0));
+ 
+-   return nir_bcsel(b, front,
+-                    nir_test_mask(b, flags, PANVK_POLYGON_CULL_FRONT),
+-                    nir_test_mask(b, flags, PANVK_POLYGON_CULL_BACK));
++   nir_def *culled =
++      nir_bcsel(b, front, nir_test_mask(b, flags, PANVK_POLYGON_CULL_FRONT),
++                nir_test_mask(b, flags, PANVK_POLYGON_CULL_BACK));
++
++   for (unsigned d = ctx->clip_count; d < ctx->distance_count; d++) {
++      nir_def *outside = nir_imm_true(b);
++
++      for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++) {
++         outside = nir_iand(b, outside,
++                            nir_flt_imm(b, load_distance(b, ctx, v, d), 0.0));
++      }
++      culled = nir_ior(b, culled, outside);
++   }
++
++   return culled;
+ }
+ 
+ static void
+-emit_vertex(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex)
++emit_point(nir_builder *b, const struct lower_ctx *ctx,
++           struct polygon_point point)
+ {
+    nir_def *last_provokes =
+       nir_ieq_imm(b, load_sysval(b, graphics, 32, poly.provoking_vertex),
+@@ -138,7 +224,7 @@ emit_vertex(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex)
+             flat ? nir_bcsel(b, last_provokes,
+                              load_slot(b, slot, VERTS_PER_TRIANGLE - 1, c),
+                              load_slot(b, slot, 0, c))
+-                 : load_slot(b, slot, vertex, c);
++                 : load_point(b, ctx, slot, point, c);
+ 
+          nir_store_output(b, value, nir_imm_int(b, slot->offset),
+                           .component = c, .src_type = slot->type,
+@@ -156,6 +242,57 @@ emit_vertex(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex)
+    nir_emit_vertex(b, 0);
+ }
+ 
++static void
++emit_vertex(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex)
++{
++   emit_point(b, ctx, (struct polygon_point){.vertex = vertex});
++}
++
++/* Output the segment where the triangle meets the boundary of a half-space */
++static void
++emit_clip_edge(nir_builder *b, const struct lower_ctx *ctx, unsigned plane)
++{
++   nir_def *dist[VERTS_PER_TRIANGLE], *outside[VERTS_PER_TRIANGLE];
++   nir_def *crosses[VERTS_PER_TRIANGLE], *weights[VERTS_PER_TRIANGLE];
++
++   for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++) {
++      dist[v] = load_distance(b, ctx, v, plane);
++      outside[v] = nir_flt_imm(b, dist[v], 0.0);
++   }
++
++   /* Edge e goes from vertex e to the next one */
++   for (unsigned e = 0; e < VERTS_PER_TRIANGLE; e++) {
++      const unsigned next = (e + 1) % VERTS_PER_TRIANGLE;
++      nir_def *comps[VERTS_PER_TRIANGLE];
++
++      crosses[e] = nir_ixor(b, outside[e], outside[next]);
++
++      comps[e] = nir_fdiv(b, dist[next], nir_fsub(b, dist[next], dist[e]));
++      comps[next] = nir_fsub_imm(b, 1.0, comps[e]);
++      comps[(e + 2) % VERTS_PER_TRIANGLE] = nir_imm_float(b, 0.0);
++      weights[e] = nir_vec(b, comps, VERTS_PER_TRIANGLE);
++   }
++
++   /* Either none or two of the edges cross it, so the first and the last one
++    * tell which.
++    */
++   nir_push_if(b, nir_ior(b, crosses[0], crosses[2]));
++   {
++      emit_point(b, ctx, (struct polygon_point){
++         .weights = nir_bcsel(b, crosses[0], weights[0], weights[1]),
++         .plane = plane,
++      });
++      emit_point(b, ctx, (struct polygon_point){
++         .weights = nir_bcsel(b, crosses[2], weights[2], weights[1]),
++         .plane = plane,
++      });
++
++      if (ctx->mode == VK_POLYGON_MODE_LINE)
++         nir_end_primitive(b, 0);
++   }
++   nir_pop_if(b, NULL);
++}
++
+ static bool
+ lower_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -187,6 +324,9 @@ lower_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+             emit_vertex(b, ctx, 0);
+             nir_end_primitive(b, 0);
+          }
++
++         for (unsigned plane = 0; plane < ctx->clip_count; plane++)
++            emit_clip_edge(b, ctx, plane);
+       }
+       nir_pop_if(b, NULL);
+    }
+@@ -236,6 +376,16 @@ panvk_per_arch(nir_lower_polygon_mode)(nir_shader *nir, VkPolygonMode mode,
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, capture_output,
+             nir_metadata_control_flow, ctx);
+ 
++   if (ctx->slots[VARYING_SLOT_CLIP_DIST0].mask ||
++       ctx->slots[VARYING_SLOT_CLIP_DIST1].mask) {
++      ctx->distance_count = MIN2(nir->info.clip_distance_array_size +
++                                    nir->info.cull_distance_array_size,
++                                 MAX_DISTANCES);
++      ctx->clip_count =
++         MIN2(nir->info.clip_distance_array_size, ctx->distance_count);
++   }
++   const unsigned clip_verts = ctx->clip_count * VERTS_PER_CLIP_EDGE;
++
+    if (add_primitive_id && !ctx->slots[VARYING_SLOT_PRIMITIVE_ID].mask) {
+       ctx->primitive_id = primitive_id;
+       nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+@@ -251,11 +401,12 @@ panvk_per_arch(nir_lower_polygon_mode)(nir_shader *nir, VkPolygonMode mode,
+ 
+    if (mode == VK_POLYGON_MODE_LINE) {
+       nir->info.gs.output_primitive = MESA_PRIM_LINE_STRIP;
+-      nir->info.gs.vertices_out = triangles * (VERTS_PER_TRIANGLE + 1);
++      nir->info.gs.vertices_out =
++         triangles * (VERTS_PER_TRIANGLE + 1 + clip_verts);
+       nir->info.gs.uses_end_primitive = true;
+    } else {
+       nir->info.gs.output_primitive = MESA_PRIM_POINTS;
+-      nir->info.gs.vertices_out = triangles * VERTS_PER_TRIANGLE;
++      nir->info.gs.vertices_out = triangles * (VERTS_PER_TRIANGLE + clip_verts);
+       nir->info.gs.uses_end_primitive = false;
+    }
+ 
