@@ -1,0 +1,6 @@
+El módulo del kernel (carpeta kernel/) se distribuye bajo GPL-2.0 o MIT, a
+elección de quien lo recibe, según el encabezado SPDX de cada archivo.
+
+Los scripts, las pruebas y la documentación se distribuyen bajo MIT.
+
+Textos completos: LICENSES/GPL-2.0.txt y LICENSES/MIT.txt.

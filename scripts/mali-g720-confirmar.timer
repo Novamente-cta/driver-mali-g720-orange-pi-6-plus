@@ -1,0 +1,9 @@
+[Unit]
+Description=Mali-G720: confirmar el driver a los dos minutos de arrancar
+
+[Timer]
+OnBootSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

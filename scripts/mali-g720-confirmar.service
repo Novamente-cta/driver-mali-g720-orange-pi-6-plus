@@ -1,0 +1,8 @@
+[Unit]
+Description=Mali-G720: confirmar que el driver nuevo funciona
+ConditionPathExists=!/var/lib/mali-g720-orange-pi-6-plus/confirmado
+ConditionPathExists=!/var/lib/mali-g720-orange-pi-6-plus/revertido
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mali-g720-orange-pi-6-plus/arranque-seguro.sh confirmar
