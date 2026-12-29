@@ -4,9 +4,9 @@
 #   sudo mali-g720 preparar [--mesa <carpeta>]   compila y deja todo listo, sin activarlo
 #   sudo mali-g720 actualizar <carpeta>          cambia la Mesa a partir del próximo arranque
 #   sudo mali-g720 probar                        lo usa sólo en el próximo arranque
-#   sudo mali-g720 mantener                      lo sigue usando mientras funcione
+#   sudo mali-g720 fijar                         lo deja como el driver de siempre
 #   sudo mali-g720 frecuencia <mín> <máx>        rango en MHz con el driver nuevo; sin números, el del sistema
-#   sudo mali-g720 volver                        el próximo arranque es el original
+#   sudo mali-g720 volver                        vuelve al original, hasta que se elija otra cosa
 #   sudo mali-g720 verificar                     comprueba que lo original no cambió
 #   sudo mali-g720 estado                        qué está en uso, frecuencia y caídas
 #   sudo mali-g720 quitar                        borra el driver nuevo por completo
@@ -16,7 +16,7 @@ AQUI=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/comun.sh
 source "${AQUI}/comun.sh"
 readonly MANIFIESTO="${ESTADO}/originales.sha256"
-readonly SERVICIOS=("${NOMBRE}.service" "${NOMBRE}-frecuencia.service")
+readonly SERVICIOS=("${NOMBRE}.service" "${NOMBRE}-frecuencia.service" "${NOMBRE}-confirmar.service")
 
 uso() { sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 preparado() { [[ -f ${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko && -f ${ENTRADA_GRUB} ]]; }
@@ -81,25 +81,33 @@ instalar_servicios() {
 	systemctl enable --quiet "${SERVICIOS[@]}"
 }
 
+instalar_entrada() {
+	local linea entrada
+	read -r linea </proc/cmdline
+	entrada=$(python3 -I "${AQUI}/entrada_grub.py" /boot/grub/grub.cfg "${linea}")
+	grub-script-check <<<"${entrada}"
+	echo "${entrada}" >"${ENTRADA_GRUB}.nueva"
+	mv "${ENTRADA_GRUB}.nueva" "${ENTRADA_GRUB}"
+	sync "${ENTRADA_GRUB}"
+}
+
 actualizar() {
 	preparado || falla "primero corré «preparar»"
 	[[ ${AQUI} != "${BIBLIOTECA}" ]] || falla "corré scripts/mali-g720 desde el repositorio"
 	copiar_mesa "${1:?falta la carpeta de Mesa}" "${MESA_EN_ESPERA}"
 	instalar_scripts
 	instalar_servicios
+	instalar_entrada
 	verificar
 	echo "La Mesa nueva se empieza a usar en el próximo arranque con el driver nuevo."
 }
 
 preparar() {
-	local mesa="" linea entrada
+	local mesa=""
 	if [[ ${1:-} == --mesa ]]; then mesa=${2:?falta la carpeta de Mesa}; fi
 	[[ $(uname -m) == aarch64 && -d ${GPU} ]] || falla "este driver es para la Orange Pi 6 Plus"
 	arranque_nuevo && falla "preparalo desde el arranque original"
 	propia "${ENTRADA_GRUB}" || falla "${ENTRADA_GRUB} ya existe y no es de este driver"
-	read -r linea </proc/cmdline
-	entrada=$(python3 -I "${AQUI}/entrada_grub.py" /boot/grub/grub.cfg "${linea}")
-	grub-script-check <<<"${entrada}"
 
 	install -d -m 0755 "${BIBLIOTECA}" "${ESTADO}"
 	# Rutas relativas: verificar() las busca debajo de otra raíz.
@@ -111,7 +119,7 @@ preparar() {
 	instalar_scripts
 	ln -sfn "${BIBLIOTECA}/mali-g720" /usr/local/sbin/mali-g720
 	instalar_servicios
-	echo "${entrada}" >"${ENTRADA_GRUB}"
+	instalar_entrada
 
 	verificar
 	echo "Listo y sin activar. Para usarlo una vez: sudo mali-g720 probar"
@@ -124,12 +132,12 @@ probar() {
 	echo "El próximo arranque usa el driver nuevo, una sola vez. El siguiente vuelve al original."
 }
 
-mantener() {
-	arranque_nuevo || falla "primero hay que arrancar con «probar»"
-	[[ -r /sys/module/panthor/version ]] || falla "está cargado el módulo original"
-	nodo_gpu >/dev/null || falla "la GPU no está disponible"
-	touch "${ESTADO}/mantener"
-	echo "Se sigue usando mientras cada sesión termine bien. Después de un cuelgue vuelve al original."
+fijar() {
+	preparado || falla "primero corré «preparar»"
+	[[ -f ${PROBADO} ]] || falla "primero hay que arrancar una vez con «probar»"
+	verificar
+	elegir fijo
+	echo "Desde el próximo arranque se usa siempre el driver nuevo. Para volver al original: sudo mali-g720 volver"
 }
 
 frecuencia() {
@@ -153,9 +161,9 @@ frecuencia() {
 }
 
 volver() {
-	rm -f "${ESTADO}/mantener"
 	grub-editenv - unset next_entry
-	echo "El próximo arranque es el original."
+	elegir original
+	echo "Desde el próximo arranque se usa el driver original. Para el nuevo: sudo mali-g720 fijar"
 }
 
 quitar() {
@@ -186,15 +194,17 @@ estado() {
 		fila "Mesa" "la del sistema, $(dpkg-query -W -f '${Version}' mesa-libgallium)"
 	fi
 	fila "Preparado" "$(preparado && echo sí || echo no)"
-	if grub-editenv list | grep -q "^next_entry=${NOMBRE}"; then
+	if grub-editenv - list | grep -q "^next_entry=${NOMBRE}"; then
+		proximo="nuevo, una sola vez"
+	elif [[ $(eleccion) == fijo ]]; then
 		proximo=nuevo
-	elif arranque_nuevo && [[ -f ${ESTADO}/mantener ]]; then
-		# El servicio lo arma recién al apagar.
-		proximo="nuevo si apagás o reiniciás bien; original después de un cuelgue"
+	elif [[ $(eleccion) == intento ]] && arranque_nuevo; then
+		proximo="nuevo, cuando termine de arrancar"
+	elif [[ $(eleccion) == intento ]]; then
+		proximo="original: el nuevo no terminó de arrancar. Para reintentar: sudo mali-g720 fijar"
 	fi
 	fila "Próximo arranque" "${proximo}"
 	[[ ! -d ${MESA_EN_ESPERA} ]] || fila "En espera" "otra Mesa, para el próximo arranque nuevo"
-	fila "Mantener" "$([[ -f ${ESTADO}/mantener ]] && echo sí || echo no)"
 	nodo_gpu >/dev/null || falla "la GPU no está disponible: el driver la retiró"
 	fila "Frecuencia pedida" "$(mhz "${DEVFREQ}/cur_freq")"
 	fila "Rango permitido" "$(mhz "${DEVFREQ}/min_freq") a $(mhz "${DEVFREQ}/max_freq")"
@@ -211,7 +221,7 @@ estado() {
 orden=${1:-}
 shift || true
 case ${orden} in
-preparar | actualizar | probar | mantener | frecuencia | volver | verificar | estado | quitar)
+preparar | actualizar | probar | fijar | frecuencia | volver | verificar | estado | quitar)
 	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
 	"${orden}" "$@"
 	;;

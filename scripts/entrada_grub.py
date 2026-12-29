@@ -1,13 +1,25 @@
 """Copia la entrada de GRUB con la que arrancó el equipo y le agrega el driver nuevo.
 
-Recibe grub.cfg y la línea de arranque del kernel, y escribe la entrada nueva por la
-salida estándar. No modifica nada.
+Recibe grub.cfg y la línea de arranque del kernel, y escribe por la salida estándar la
+entrada nueva y cuándo se elige sola. No modifica nada.
 """
 import re
 import sys
 
 IDENTIFICADOR = "mali-g720-nuevo"
 ARGUMENTOS = "mali_g720=nuevo modprobe.blacklist=panthor"
+
+# GRUB anota que intentó arrancar con el driver nuevo, y el servicio lo confirma cuando el
+# escritorio está andando. Un arranque sin confirmar hace que el siguiente sea el original.
+ELECCION = f"""if [ "${{mali_g720}}" = fijo -a -z "${{boot_once}}" ]; then
+	set default={IDENTIFICADOR}
+	set mali_g720=intento
+	if [ "${{env_block}}" ]; then
+		save_env -f "${{env_block}}" mali_g720
+	else
+		save_env mali_g720
+	fi
+fi"""
 
 
 def entradas(configuracion: str) -> list[list[str]]:
@@ -36,7 +48,9 @@ def argumentos_kernel(cuerpo: list[str]) -> list[str]:
 
 
 def main() -> int:
-    ruta, arranque = sys.argv[1], sys.argv[2].split()
+    ruta = sys.argv[1]
+    # También se puede generar desde el arranque nuevo, que ya trae los argumentos propios.
+    arranque = [a for a in sys.argv[2].split() if a not in ARGUMENTOS.split()]
     kernel = arranque[0].removeprefix("BOOT_IMAGE=")
     with open(ruta, encoding="utf-8") as archivo:
         for cuerpo in entradas(archivo.read()):
@@ -48,6 +62,7 @@ def main() -> int:
                 es_kernel = linea.split()[:1] == ["linux"]
                 print(f"{linea.rstrip()} {ARGUMENTOS}" if es_kernel else linea)
             print("}")
+            print(ELECCION)
             return 0
     print("ninguna entrada de GRUB coincide con el arranque actual", file=sys.stderr)
     return 1

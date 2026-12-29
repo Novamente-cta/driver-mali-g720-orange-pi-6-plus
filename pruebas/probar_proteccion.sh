@@ -63,8 +63,13 @@ falso modinfo "case \"\$*\" in *depends*) echo gpu-sched,drm_exec;; *) echo /usr
 falso make 'while [[ $1 != -C ]]; do shift; done; echo nuevo >"$2/panthor.ko"'
 falso systemctl ':'
 falso grub-script-check 'cat >/dev/null'
-falso grub-reboot 'echo "$1" >/estado/proximo'
-falso grub-editenv 'case "$*" in *unset*) rm -f /estado/proximo;; *) echo "next_entry=$(cat /estado/proximo 2>/dev/null)";; esac'
+falso grub-reboot 'grub-editenv - set "next_entry=$1"'
+falso grub-editenv 'E=/boot/grub/grubenv; case $2 in
+list) cat "$E" ;;
+set) grep -v "^${3%%=*}=" "$E" >"$E.n"; echo "$3" >>"$E.n"; cat "$E.n" >"$E" ;;
+unset) grep -v "^$3=" "$E" >"$E.n"; cat "$E.n" >"$E" ;;
+*) exit 1 ;; esac; rm -f "$E.n"'
+falso sleep ':'
 falso python3 'case "$*" in *comprobar_mesa*) [[ ! -e /estado/mesa_falla ]];; *) exec /usr/bin/python3 "$@";; esac'
 falso modprobe 'echo "modprobe $*" >>/estado/modulos'
 falso insmod '[[ ! -e /estado/insmod_falla ]] && echo "insmod $*" >>/estado/modulos'
@@ -73,13 +78,21 @@ linea() { echo "$1" >"${T}/cmdline"; }
 dentro() { chroot "${R}" env PATH=/falsos:/usr/sbin:/usr/bin "$@"; }
 mali() { dentro /repo/scripts/mali-g720 "$@"; }
 arranque() { dentro /usr/local/lib/mali-g720/arranque.sh "$@"; }
-proximo() { [[ $(cat "${R}/estado/proximo" 2>/dev/null || echo original) == "$1" ]]; }
+variable() { sed -n "s/^$1=//p" "${R}/boot/grub/grubenv"; }
+# Lo mismo que decide la entrada de GRUB: primero la elección de una vez y después la fija.
+proximo() {
+	local elegido=original
+	if [[ -n $(variable next_entry) ]]; then elegido=$(variable next_entry)
+	elif [[ $(variable mali_g720) == fijo ]]; then elegido=mali-g720-nuevo; fi
+	[[ ${elegido} == "$1" ]]
+}
 suma() { (cd "${R}" && cat boot/grub/grub.cfg "${M}"/modules.* "${M}/kernel/panthor.ko" "${L}"/lib* "${L}/gbm/dri_gbm.so" | sha256sum); }
-# GRUB consume la elección de una sola vez al arrancar.
+# GRUB consume la elección de una sola vez, y anota el intento si el driver nuevo está fijo.
 reiniciar() {
-	if [[ -e ${R}/estado/proximo ]]; then linea "BOOT_IMAGE=/boot/k root=a quiet mali_g720=nuevo modprobe.blacklist=panthor"
+	if proximo mali-g720-nuevo; then linea "BOOT_IMAGE=/boot/k root=a quiet mali_g720=nuevo modprobe.blacklist=panthor"
 	else linea "BOOT_IMAGE=/boot/k root=a quiet"; fi
-	rm -f "${R}/estado/proximo"
+	if [[ -n $(variable next_entry) ]]; then dentro grub-editenv - unset next_entry
+	elif [[ $(variable mali_g720) == fijo ]]; then dentro grub-editenv - set mali_g720=intento; fi
 	for a in "${bibliotecas[@]}"; do umount "${L}/${a}" 2>/dev/null || true; done
 }
 
@@ -90,7 +103,8 @@ antes=$(suma)
 exigir "preparar deja todo listo" mali preparar --mesa /mesa
 exigir "preparar no activa nada" proximo original
 exigir "preparar no cambia lo original" test "$(suma)" == "${antes}"
-exigir_falla "mantener se rechaza sin haber probado" mali mantener
+exigir_falla "fijar se rechaza sin haber probado" mali fijar
+exigir "la entrada de GRUB elige sola el driver fijo" grep -q "set default=mali-g720-nuevo" "${R}/boot/grub/custom.cfg"
 
 echo "sky1_l2_cache=0" >"${R}/var/lib/mali-g720/opciones"
 exigir "probar arma un solo arranque" mali probar
@@ -100,29 +114,45 @@ exigir "el arranque nuevo se activa" arranque activar
 exigir "carga el módulo nuevo con sus opciones" grep -qx "insmod /usr/local/lib/mali-g720/modulo/${K}/panthor.ko sky1_l2_cache=0" "${R}/estado/modulos"
 exigir "usa la Mesa nueva" grep -q nueva "${L}/libvulkan_panfrost.so"
 exigir "lo original sigue intacto por debajo" mali verificar
-exigir "sin mantener, apagar bien vuelve al original" arranque apagar
+exigir "sin fijarlo, apagar bien vuelve al original" arranque apagar
 exigir "el próximo es el original" proximo original
+exigir_falla "sin el módulo nuevo no se confirma" arranque confirmar
 
 echo 1.0.0 >"${R}/sys/module/panthor/version"
-exigir "mantener se acepta con el driver nuevo" mali mantener
+exigir "el arranque nuevo se confirma" arranque confirmar
+exigir "fijar se acepta después de probarlo" mali fijar
 exigir_falla "frecuencia rechaza un nivel que no existe" mali frecuencia 600 999
 exigir "frecuencia acepta un rango válido" mali frecuencia 600 1000
 exigir "y lo aplica" test "$(cat "${D}/min_freq" "${D}/max_freq" | xargs)" == "600000000 1000000000"
 echo 600000000 >"${D}/max_freq"
 exigir "se vuelve a aplicar al arrancar" arranque frecuencia
 exigir "con el máximo elegido" grep -qx 1000000000 "${D}/max_freq"
-exigir "apagado ordenado" arranque apagar
-exigir "mantener rearma el nuevo" proximo mali-g720-nuevo
+exigir "queda para el próximo arranque" proximo mali-g720-nuevo
 reiniciar
 exigir "segundo arranque nuevo" arranque activar
+exigir "confirmado" arranque confirmar
 reiniciar
-exigir "tras un cuelgue, sin apagado ordenado, vuelve el original" grep -vq mali_g720 "${T}/cmdline"
+exigir "tras un cuelgue trabajando, sigue el nuevo" grep -q mali_g720 "${T}/cmdline"
+exigir "actualizar desde el driver nuevo no duplica la entrada" mali actualizar /mesa
+exigir "hay una sola" test "$(grep -c "mali_g720=nuevo" "${R}/boot/grub/custom.cfg")" == 1
+rm -r "${R}/usr/local/lib/mali-g720/mesa.en-espera"
+reiniciar
+exigir "si se cuelga antes de confirmar, vuelve el original" grep -vq mali_g720 "${T}/cmdline"
 exigir "y lo original no cambió" test "$(suma)" == "${antes}"
+reiniciar
+exigir "sigue el original hasta que se elija otra cosa" grep -vq mali_g720 "${T}/cmdline"
+exigir "fijar se acepta desde el original" mali fijar
+reiniciar
+exigir "vuelve el nuevo" grep -q mali_g720 "${T}/cmdline"
+exigir "apagar enseguida, en orden, también confirma" arranque apagar
+exigir "el próximo es el nuevo" proximo mali-g720-nuevo
+exigir "volver deja el original" mali volver
+exigir "el próximo es el original" proximo original
 
-mali probar >/dev/null; reiniciar
+mali fijar >/dev/null; reiniciar
 rm "${R}/dev/dri/card9"
 exigir "apagar con la GPU caída" arranque apagar
-exigir "no rearma si la GPU se perdió" proximo original
+exigir "no confirma si la GPU se perdió" proximo original
 touch "${R}/dev/dri/card9" "${R}/estado/insmod_falla"; : >"${R}/estado/modulos"
 exigir "si el módulo nuevo no carga, sigue" arranque activar
 exigir "usa el módulo original" grep -qx "modprobe panthor" "${R}/estado/modulos"

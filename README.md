@@ -63,21 +63,36 @@ sudo scripts/mali-g720 preparar    # compila y deja todo listo, sin activarlo
 sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 ```
 
+Reiniciá. Si te convence, dejalo como el driver de siempre:
+
+```bash
+sudo mali-g720 fijar
+```
+
+Para volver al original, `sudo mali-g720 volver` y reiniciar. Con `fijar` se vuelve al nuevo cuando quieras.
+
 | Orden | Qué hace |
 | --- | --- |
 | `sudo mali-g720 estado` | Driver en uso, frecuencia pedida y real, caídas |
-| `sudo mali-g720 mantener` | Lo sigue usando en los arranques siguientes, mientras funcione |
+| `sudo mali-g720 fijar` | Usa siempre el driver nuevo, desde el próximo arranque |
+| `sudo mali-g720 volver` | Usa siempre el original, desde el próximo arranque |
 | `sudo scripts/mali-g720 actualizar <carpeta>` | Cambia la Mesa a partir del próximo arranque con el driver nuevo |
 | `sudo mali-g720 frecuencia 600 1000` | Rango en MHz con el driver nuevo. Sin números, el del sistema. El arranque original no cambia |
-| `sudo mali-g720 volver` | El próximo arranque es el original |
 | `sudo mali-g720 verificar` | Comprueba con SHA-256 que los archivos originales no cambiaron |
 | `sudo mali-g720 quitar` | Borra el driver nuevo por completo |
 
 ### Si algo sale mal
 
-**Reiniciá, aunque sea con el botón: vuelve el driver original.** El arranque nuevo se arma de a uno por vez, y sólo un
-apagado ordenado con la GPU sana puede armar el siguiente. Un cuelgue, un corte de luz o una pantalla negra no llegan a
-hacerlo. Si el módulo nuevo no carga, o la Mesa nueva no puede abrir la GPU, ese mismo arranque sigue con lo original.
+**Si la pantalla no aparece, reiniciá con el botón: vuelve el driver original.** Cada arranque con el driver nuevo tiene que
+confirmarse, y eso pasa 45 segundos después de iniciar el escritorio o al apagar en orden. Si no llega, el siguiente es el
+original y queda así hasta que corras `sudo mali-g720 fijar`. Por eso también sirve para volver a propósito: cortá la energía
+antes de esos 45 segundos.
+
+Un cuelgue o un corte de luz más tarde no cambia la elección: el equipo vuelve con el driver nuevo. Si el módulo nuevo no
+carga, o la Mesa nueva no puede abrir la GPU, ese mismo arranque sigue con lo original.
+
+La entrada de arranque es para el kernel con el que se preparó. Si cambiás de kernel, corré `volver`, reiniciá y repetí
+`preparar`.
 
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 

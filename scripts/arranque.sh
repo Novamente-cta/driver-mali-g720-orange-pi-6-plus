@@ -3,7 +3,8 @@
 #
 #   activar      carga el módulo nuevo y superpone Mesa, sin escribir en el sistema
 #   frecuencia   aplica el rango elegido, cuando udev ya terminó con la GPU
-#   apagar       si la GPU terminó sana y se eligió mantener, arma el próximo arranque
+#   confirmar    espera al escritorio y anota que el arranque salió bien
+#   apagar       lo anota también si se apaga antes, con la GPU sana
 set -euo pipefail
 
 # shellcheck source=scripts/comun.sh
@@ -11,6 +12,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/comun.sh"
 
 # Segundos para que la Mesa nueva abra la GPU. Menos que TimeoutStartSec del servicio.
 readonly ESPERA_MESA=10
+# Tiempo para que el escritorio se dibuje. Si la placa se congela antes, vuelve el original.
+readonly ESPERA_CONFIRMAR=45
+
+arranco_bien() { [[ -r /sys/module/panthor/version ]] && nodo_gpu >/dev/null; }
+
+confirmar() {
+	touch "${PROBADO}"
+	[[ $(eleccion) != intento ]] || elegir fijo
+}
 
 cargar_modulo() {
 	local modulo="${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko"
@@ -60,10 +70,13 @@ frecuencia)
 	[[ ! -r /sys/module/panthor/version ]] || aplicar_frecuencia
 	;;
 apagar)
-	if [[ -f ${ESTADO}/mantener ]] && nodo_gpu >/dev/null; then
-		grub-reboot "${NOMBRE}-nuevo"
-		sync /boot/grub/grubenv
-	fi
+	# Un apagado ordenado antes de confirmar no es una falla.
+	! arranco_bien || confirmar
 	;;
-*) falla "uso: $0 activar|frecuencia|apagar" ;;
+confirmar)
+	sleep "${ESPERA_CONFIRMAR}"
+	arranco_bien || falla "el driver nuevo no quedó funcionando: el próximo arranque es el original"
+	confirmar
+	;;
+*) falla "uso: $0 activar|frecuencia|confirmar|apagar" ;;
 esac

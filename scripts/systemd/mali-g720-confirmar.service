@@ -1,0 +1,12 @@
+[Unit]
+Description=Confirma que el driver nuevo de la Mali-G720 arrancó bien
+ConditionKernelCommandLine=mali_g720=nuevo
+After=mali-g720.service display-manager.service
+
+[Service]
+# Espera al escritorio sin demorar el arranque.
+Type=simple
+ExecStart=/usr/local/lib/mali-g720/arranque.sh confirmar
+
+[Install]
+WantedBy=multi-user.target
