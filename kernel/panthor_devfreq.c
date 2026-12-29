@@ -605,8 +605,9 @@ void panthor_devfreq_resume(struct panthor_device *ptdev)
 	panthor_devfreq_reset(pdevfreq);
 
 	/*
-	 * Clear the SCMI rate-limiting state. The performance state itself is
-	 * restored by the power domain, so last_set_freq is still right.
+	 * Clear the SCMI rate-limiting state. The SCMI perf domain refuses the
+	 * zero state, so the level survives a runtime suspend and last_set_freq
+	 * is still right.
 	 */
 	pdevfreq->last_set_time = 0;
 	pdevfreq->scmi_err_count = 0;

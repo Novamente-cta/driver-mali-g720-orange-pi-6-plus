@@ -36,6 +36,15 @@ cd mesa
 sed -i 's/-Dgallium-rusticl=true/& -Dgallium-rusticl-enable-drivers=panfrost/' debian/rules
 grep -q 'rusticl-enable-drivers=panfrost' debian/rules
 
+# Venus es el driver de Vulkan para máquinas virtuales. Pide venus-protocol-dev, que
+# Ubuntu 26.04 no tiene, y en la placa no se usa.
+sed -i 's/lavapipe venus/lavapipe/; s/amd swrast virtio/amd swrast/' debian/rules
+sed -i '/^ venus-protocol-dev/d' debian/control debian/control.in
+if grep -E 'lavapipe venus|swrast virtio' debian/rules || grep venus-protocol debian/control; then
+	echo "ERROR: el empaquetado cambió y no se pudo sacar Venus" >&2
+	exit 1
+fi
+
 dch --force-bad-version --distribution resolute --force-distribution --newversion "${VERSION}" \
 	"Mesa ${MESA} para la Mali-G720 de la Orange Pi 6 Plus."
 mk-build-deps --install --remove --tool 'apt-get --yes --no-install-recommends' debian/control

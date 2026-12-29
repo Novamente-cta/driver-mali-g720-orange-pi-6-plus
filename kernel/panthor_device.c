@@ -361,6 +361,10 @@ void panthor_device_unplug(struct panthor_device *ptdev)
 	panthor_gpu_unplug(ptdev);
 	panthor_pwr_unplug(ptdev);
 
+	/* Balance the pm_runtime_forbid() in panthor_device_init(). */
+	if (panthor_is_sky1(ptdev))
+		pm_runtime_allow(ptdev->base.dev);
+
 	pm_runtime_dont_use_autosuspend(ptdev->base.dev);
 	pm_runtime_put_sync_suspend(ptdev->base.dev);
 

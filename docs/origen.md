@@ -37,6 +37,10 @@ Portadas a 6.19 desde el árbol principal de Linux, en este orden:
 | `6a47f9fd2d9` | Osama Abdelkader | fix firmware control interface bounds checks |
 | `4a2c8cbe9bc` | Osama Abdelkader | return error on truncated firmware |
 | `a431d4ec5d9` | Boris Brezillon | Fully disable the AS even if it's going to be |
+| `ec86c43dcff` | Osama Abdelkader | validate userspace queue count against initialized firmware slot count |
+| `8e7460eac78` | Adrián Larumbe | Support partial unmaps of huge pages |
+
+La detección de páginas grandes del último sigue los segmentos de memoria, como `b90f0094937`, para todos los búferes.
 
 ## Integración de Sky1
 

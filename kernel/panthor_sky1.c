@@ -209,8 +209,8 @@ bool panthor_sky1_hard_reset(struct panthor_device *ptdev)
 
 	drm_warn(&ptdev->base, "Sky1: resetting the GPU through its reset line\n");
 
-	panthor_sched_block_hw_access(ptdev);
 	mutex_lock(&ptdev->pm.mmio_lock);
+	panthor_sched_block_hw_access(ptdev);
 	unmap_mapping_range(ptdev->base.anon_inode->i_mapping,
 			    DRM_PANTHOR_USER_MMIO_OFFSET, 0, 1);
 	panthor_mmu_block_hw_access(ptdev);
@@ -224,8 +224,8 @@ bool panthor_sky1_hard_reset(struct panthor_device *ptdev)
 	panthor_hw_soft_reset(ptdev);
 
 	panthor_mmu_unblock_hw_access(ptdev);
-	mutex_unlock(&ptdev->pm.mmio_lock);
 	panthor_sched_unblock_hw_access(ptdev);
+	mutex_unlock(&ptdev->pm.mmio_lock);
 
 	return true;
 }
