@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:06:12 +0000
+Subject: [PATCH 23/23] =?UTF-8?q?poly,=20panvk:=20teselaci=C3=B3n=20y=20me?=
+ =?UTF-8?q?moria=20de=20geometr=C3=ADa=20sin=20operaciones=20at=C3=B3micas?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+El teselador reservaba los puntos de cada parche con un contador atómico.
+Ahora se cuentan junto con los índices, se suman los prefijos y se reserva
+todo de una vez. Las demás reservas las hace una sola invocación, con una
+barrera antes de la siguiente, así que tampoco hacen falta.
+
+Hay plataformas cuyo kernel marca la memoria de la GPU como no cacheable, y
+ahí las atómicas no tienen efecto: cada reserva pisaba a la anterior.
+
+De paso, un dibujo que no entra se descarta entero antes de escribir, y no
+se despacha el conteo de la geometría cuando nadie lo lee.
+---
+ src/panfrost/libpan/geometry.cl             | 48 +++++++++++---
+ src/panfrost/libpan/geometry.h              |  8 ++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 11 ++--
+ src/poly/cl/tessellator.h                   | 72 +++++++++++----------
+ src/poly/geometry.h                         | 35 +++-------
+ src/poly/tessellator.h                      |  4 ++
+ 6 files changed, 101 insertions(+), 77 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index ebbcb0ee..909bcf73 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -125,22 +125,32 @@ panlib_tess_setup_indirect(global struct poly_tess_params *p,
+    grids->tessellator[2] = 1;
+ }
+ 
++/* Nothing was allocated for a draw without indices, or that doesn't fit */
++static inline bool
++tess_skip(constant struct poly_tess_params *p, enum poly_tess_mode mode)
++{
++   return mode == POLY_TESS_MODE_WITH_COUNTS && p->out_draws[0] == 0;
++}
++
+ KERNEL(1)
+ panlib_tess_isoline(constant struct poly_tess_params *p, uint tess_mode__2)
+ {
+-   poly_tess_isoline_process(p, cl_global_id.x, tess_mode__2);
++   if (!tess_skip(p, tess_mode__2))
++      poly_tess_isoline_process(p, cl_global_id.x, tess_mode__2);
+ }
+ 
+ KERNEL(1)
+ panlib_tess_tri(constant struct poly_tess_params *p, uint tess_mode__2)
+ {
+-   poly_tess_tri_process(p, cl_global_id.x, tess_mode__2);
++   if (!tess_skip(p, tess_mode__2))
++      poly_tess_tri_process(p, cl_global_id.x, tess_mode__2);
+ }
+ 
+ KERNEL(1)
+ panlib_tess_quad(constant struct poly_tess_params *p, uint tess_mode__2)
+ {
+-   poly_tess_quad_process(p, cl_global_id.x, tess_mode__2);
++   if (!tess_skip(p, tess_mode__2))
++      poly_tess_quad_process(p, cl_global_id.x, tess_mode__2);
+ }
+ 
+ KERNEL(256)
+@@ -149,23 +159,41 @@ panlib_prefix_sum_tess(global struct poly_tess_params *p)
+    POLY_DECL_PREFIX_SUM_SCRATCH(scratch, 16, 256);
+    poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
+                    cl_group_id.x, 256);
++   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
++   poly_prefix_sum(scratch, p->coord_allocs, p->nr_patches, 1 /* words */,
++                   cl_group_id.x, 256);
+ 
+-   /* The sum is inclusive, so its last element is the size of the draw. Elect
+-    * one invocation to allocate the index buffer.
++   /* The sums are inclusive, so their last elements are the size of the draw.
++    * Elect one invocation to allocate the points and the indices.
+     */
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    if (cl_local_id.x != 0)
+       return;
+ 
+-   uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
+-   uint offs = POLY_HEAP_ALLOC_FAILED;
++   const uint last = p->nr_patches - 1;
++   uint total = p->nr_patches > 0 ? p->counts[last] : 0;
++   const uint points = p->nr_patches > 0 ? p->coord_allocs[last] : 0;
++   uint offs = 0;
+ 
+-   if (total < p->heap->size / sizeof(uint32_t))
+-      offs = poly_heap_try_alloc_offs(p->heap, total * sizeof(uint32_t), 16);
++   /* PANLIB_MAX_PATCHES times the 65 * 65 points of the largest patch fit in 32
++    * bits. The indices might not, but there are at most two triangles per point:
++    * if the points fit in the heap, their sum didn't wrap.
++    */
++   const ulong points_B = (ulong)points * sizeof(struct poly_tess_point);
++   if (total > 0) {
++      offs = points_B < p->heap->size
++                ? poly_heap_try_alloc_offs(
++                     p->heap, points_B + (ulong)total * sizeof(uint32_t), 16)
++                : POLY_HEAP_ALLOC_FAILED;
++   }
+ 
+-   if (offs == POLY_HEAP_ALLOC_FAILED) {
++   if (offs == POLY_HEAP_ALLOC_FAILED || total == 0) {
+       total = 0;
+       offs = 0;
++   } else {
++      p->patch_coord_buffer =
++         (global struct poly_tess_point *)(p->heap->base + offs);
++      offs += points_B;
+    }
+ 
+    p->index_buffer = (global uint32_t *)(p->heap->base + offs);
+diff --git a/src/panfrost/libpan/geometry.h b/src/panfrost/libpan/geometry.h
+index cbbfbdf6..5558edb8 100644
+--- a/src/panfrost/libpan/geometry.h
++++ b/src/panfrost/libpan/geometry.h
+@@ -12,12 +12,14 @@
+  */
+ #define POLY_SW_VS_INSTANCE_ALIGN 4
+ 
+-/* Memory mapped past the end of the heap that catches the writes of a patch
+- * once the heap is exhausted. The largest one is the index buffer of a quad
+- * patch with every tessellation level at 64: 64 * 64 * 2 * 3 indices.
++/* Memory mapped past the end of the heap, where the shaders of a draw that was
++ * dropped because the heap is exhausted may still load from.
+  */
+ #define POLY_HEAP_SINK_SIZE_B (128 * 1024)
+ 
++/* All the points of a tessellated draw are allocated at once */
++#define POLY_TESS_PREFIX_SUM_POINTS
++
+ #include "poly/geometry.h"
+ #include "poly/tessellator.h"
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index e00a2e88..aa9295ab 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4137,10 +4137,9 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       dispatches_left++;
+    if (vs->bin_size)
+       dispatches_left++;
+-   if (gsi->count_words)
+-      dispatches_left++;
+-   if (gsi->count_words && gsi->prefix_sum)
+-      dispatches_left++;
++   /* Without a prefix sum nothing reads the counts */
++   if (gsi->prefix_sum)
++      dispatches_left += 2;
+    if (pre && cmdbuf->state.gfx.xfb.active)
+       dispatches_left++;
+    if (main->bin_size)
+@@ -4220,14 +4219,14 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       };
+    };
+ 
+-   if (gsi->count_words) {
++   if (gsi->prefix_sum) {
+       dispatches_left--;
+       gs_disp.barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                             : PANVK_CSF_BARRIER_SYNC;
+       launch_gfx_cs(cmdbuf, count, &cmdbuf->state.gfx.gs.desc, 0, &gs_disp);
+    }
+ 
+-   if (gsi->count_words && gsi->prefix_sum) {
++   if (gsi->prefix_sum) {
+       dispatches_left--;
+       enum panlib_barrier barrier = dispatches_left > 0 ?
+          PANLIB_BARRIER_CSF_WAIT : PANLIB_BARRIER_CSF_SYNC;
+diff --git a/src/poly/cl/tessellator.h b/src/poly/cl/tessellator.h
+index 03806820..9ff357b5 100644
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -144,15 +144,6 @@ poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+       if (patch == 0)
+          offset_el = 0;
+ 
+-#ifdef POLY_HEAP_SINK_SIZE_B
+-      /* Without an index buffer, or if the prefix sum wrapped, write where it
+-       * can't do any harm. The draw never reads the sink.
+-       */
+-      const uint total_el = p->out_draws[0];
+-      if (offset_el > total_el || count > total_el - offset_el)
+-         return p->heap->base + p->heap->size;
+-#endif
+-
+       return &p->index_buffer[offset_el];
+    }
+ 
+@@ -182,17 +173,31 @@ poly_draw_empty(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+ {
+    if (mode == POLY_TESS_MODE_COUNT) {
+       p->counts[patch] = 0;
++#ifdef POLY_TESS_PREFIX_SUM_POINTS
++      p->coord_allocs[patch] = 0;
++#endif
+    }
+ }
+ 
+ /*
+  * Allocate heap memory for domain points for a patch. The allocation
+  * is recorded in the coord_allocs[] array, which is in elements.
++ *
++ * Drivers that define POLY_TESS_PREFIX_SUM_POINTS prefix sum the number of
++ * points of each patch along with the number of indices, and allocate all of
++ * them at once. The tessellator doesn't touch the heap then.
+  */
+ static inline global struct poly_tess_point *
+-poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+-                       uint count)
++poly_alloc_points(constant struct poly_tess_params *p,
++                  enum poly_tess_mode mode, uint patch, uint count)
+ {
++   if (mode == POLY_TESS_MODE_COUNT) {
++#ifdef POLY_TESS_PREFIX_SUM_POINTS
++      p->coord_allocs[patch] = count;
++#endif
++      return NULL;
++   }
++
+    /* If we're recording statistics, increment now. The statistic is for
+     * tessellation evaluation shader invocations, which is equal to the number
+     * of domain points generated.
+@@ -201,22 +206,23 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+       atomic_fetch_add((volatile atomic_uint *)(p->statistic), count);
+    }
+ 
+-   uint32_t elsize_B = sizeof(struct poly_tess_point);
+-   uint32_t alloc_B = poly_heap_alloc_patch_offs(p->heap, elsize_B * count, 16);
+-
+-#ifdef POLY_HEAP_SINK_SIZE_B
+-   /* The indices of this patch are part of the draw already, and all the patches
+-    * that end up in the sink overwrite each other. Drop the draw.
++#ifdef POLY_TESS_PREFIX_SUM_POINTS
++   /* The sum is inclusive. Each patch only looks at its own element, so it can
++    * be replaced with the start of the patch.
+     */
+-   if (alloc_B == p->heap->size)
+-      p->out_draws[1] = 0;
+-#endif
++   uint32_t first_el = p->coord_allocs[patch] - count;
+ 
++   p->coord_allocs[patch] = first_el;
++   return p->patch_coord_buffer + first_el;
++#else
++   uint32_t elsize_B = sizeof(struct poly_tess_point);
++   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count, 16);
+    uint32_t alloc_el = alloc_B / elsize_B;
+ 
+    p->coord_allocs[patch] = alloc_el;
+    return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
+                                             alloc_B);
++#endif
+ }
+ 
+ // Microsoft D3D11 Fixed Function Tessellator Reference - May 7, 2012
+@@ -792,10 +798,10 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
+ 
+    /* Points */
+    uint num_points = numPointsPerLine * numLines;
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      global struct poly_tess_point *points =
+-         poly_heap_alloc_points(p, patch, num_points);
++   global struct poly_tess_point *points =
++      poly_alloc_points(p, mode, patch, num_points);
+ 
++   if (mode != POLY_TESS_MODE_COUNT) {
+       for (int line = 0, pointOffset = 0; line < numLines; line++) {
+          FXP fxpV =
+             PlacePointIn1D(&lineDensityTessFactorCtx, lineDensityOdd, line);
+@@ -916,14 +922,14 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+           (FXP_ONE == outsideTessFactor[Weq0])) {
+ 
+          /* Just do minimum tess factor */
++         global struct poly_tess_point *points =
++            poly_alloc_points(p, mode, patch, 3);
++
+          if (mode == POLY_TESS_MODE_COUNT) {
+             p->counts[patch] = 3;
+             return;
+          }
+ 
+-         global struct poly_tess_point *points =
+-            poly_heap_alloc_points(p, patch, 3);
+-
+          DefinePoint(&points[0], 0,
+                      FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
+          DefinePoint(&points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
+@@ -982,9 +988,9 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+    }
+ 
+    /* GENERATE POINTS */
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
++   ctx.Point = poly_alloc_points(p, mode, patch, NumPoints);
+ 
++   if (mode != POLY_TESS_MODE_COUNT) {
+       // Generate exterior ring edge points, clockwise starting from point V
+       // (VW, the U==0 edge)
+       int pointOffset = 0;
+@@ -1257,6 +1263,9 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+           (FXP_ONE == outsideTessFactor[Veq1])) {
+ 
+          /* Just do minimum tess factor */
++         global struct poly_tess_point *points =
++            poly_alloc_points(p, mode, patch, 4);
++
+          if (!p->points_mode) {
+             ctx.Index = poly_draw(p, mode, false, patch, 6);
+             if (mode == POLY_TESS_MODE_COUNT)
+@@ -1270,9 +1279,6 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+                return;
+          }
+ 
+-         global struct poly_tess_point *points =
+-            poly_heap_alloc_points(p, patch, 4);
+-
+          DefinePoint(&points[0], 0, 0);
+          DefinePoint(&points[1], FXP_ONE, 0);
+          DefinePoint(&points[2], FXP_ONE, FXP_ONE);
+@@ -1319,9 +1325,9 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+                            (numPointsForInsideTessFactor[V] - 2);
+    NumPoints += numInteriorPoints;
+ 
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
++   ctx.Point = poly_alloc_points(p, mode, patch, NumPoints);
+ 
++   if (mode != POLY_TESS_MODE_COUNT) {
+       // Generate exterior ring edge points, clockwise from top-left
+       int pointOffset = 0;
+       for (int edge = 0; edge < QUAD_EDGES; edge++) {
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 9c804e6f..1f92ced7 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -153,9 +153,13 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
+  * aborting.
+  *
+  * Drivers opt in by defining POLY_HEAP_SINK_SIZE_B, promising that much memory
+- * is mapped right after heap->size. Everything the tessellator writes for a
+- * single patch fits in that sink, so an exhausted heap drops geometry but can
+- * neither fault nor abort, either of which would lose the whole context.
++ * is mapped right after heap->size for the shaders of a dropped draw to load
++ * from. An exhausted heap drops geometry but can neither fault nor abort, either
++ * of which would lose the whole context.
++ *
++ * They also promise that a single invocation allocates at a time, with a barrier
++ * before the next one. That makes atomics unnecessary, and some platforms map
++ * all the memory of the GPU as non-cacheable, where atomics have no effect.
+  */
+ static inline uint
+ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+@@ -165,38 +169,19 @@ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+    if (size_B >= heap->size)
+       return POLY_HEAP_ALLOC_FAILED;
+ 
+-   volatile global atomic_uint *bottom =
+-      (volatile global atomic_uint *)(&heap->bottom);
+    const uint reserve_B = (uint)size_B + align_B;
+-   const uint offs = atomic_fetch_add(bottom, reserve_B);
++   const uint offs = heap->bottom;
+ 
+-   if (offs > heap->size || heap->size - offs < reserve_B) {
+-      /* Give it back so that failed allocations can't wrap the counter */
+-      atomic_fetch_add(bottom, -reserve_B);
++   if (offs > heap->size || heap->size - offs < reserve_B)
+       return POLY_HEAP_ALLOC_FAILED;
+-   }
+ 
++   heap->bottom = offs + reserve_B;
+    return align(offs, align_B);
+ #else
+    return poly_heap_alloc_offs(heap, size_B, align_B);
+ #endif
+ }
+ 
+-/* Offset of a per-patch allocation, falling back to the sink */
+-static inline uint
+-poly_heap_alloc_patch_offs(global struct poly_heap *heap, uint size_B,
+-                           uint align_B)
+-{
+-   uint offs = poly_heap_try_alloc_offs(heap, size_B, align_B);
+-
+-#ifdef POLY_HEAP_SINK_SIZE_B
+-   if (offs == POLY_HEAP_ALLOC_FAILED)
+-      offs = heap->size;
+-#endif
+-
+-   return offs;
+-}
+-
+ static inline global void *
+ poly_heap_alloc(global struct poly_heap *heap, uint size_B, uint align_B)
+ {
+diff --git a/src/poly/tessellator.h b/src/poly/tessellator.h
+index 6087d97d..c2a08f86 100644
+--- a/src/poly/tessellator.h
++++ b/src/poly/tessellator.h
+@@ -40,6 +40,10 @@ struct poly_tess_params {
+ 
+    /* Per-patch index within the heap for the tess coords, written by the
+     * tessellator based on the allocated memory.
++    *
++    * With POLY_TESS_PREFIX_SUM_POINTS it's within patch_coord_buffer, and it
++    * holds the number of points of each patch until the tessellator runs with
++    * counts, prefix summed like the count buffer.
+     */
+    DEVICE(uint32_t) coord_allocs;
+ 
