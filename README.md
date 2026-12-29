@@ -60,6 +60,8 @@ sudo scripts/instalar.sh --mesa ./paquetes
 
 El módulo original no se borra. Si dos arranques seguidos no llegan a confirmarse, el tercero vuelve solo al original.
 
+> No suspendas el equipo con este driver: ese camino todavía no está probado.
+
 ## Usar
 
 ```bash
