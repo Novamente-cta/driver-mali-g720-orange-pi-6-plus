@@ -45,6 +45,16 @@ if grep -E 'lavapipe venus|swrast virtio' debian/rules || grep venus-protocol de
 	exit 1
 fi
 
+# Mesa pide wayland-protocols 1.49 y Ubuntu 26.04 trae 1.47. Son definiciones que se usan
+# sólo al compilar: se baja la versión que fija Mesa, con su suma, y no se empaqueta.
+apt-get install --yes --no-install-recommends meson
+meson subprojects download wayland-protocols
+cat >>debian/not-installed <<'FIN'
+usr/include/wayland-protocols/*
+usr/share/pkgconfig/wayland-protocols.pc
+usr/share/wayland-protocols/*
+FIN
+
 dch --force-bad-version --distribution resolute --force-distribution --newversion "${VERSION}" \
 	"Mesa ${MESA} para la Mali-G720 de la Orange Pi 6 Plus."
 mk-build-deps --install --remove --tool 'apt-get --yes --no-install-recommends' debian/control
