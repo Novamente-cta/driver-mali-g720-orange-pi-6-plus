@@ -40,7 +40,7 @@ readonly M="${R}/usr/lib/modules/${K}"
 readonly L="${R}/usr/lib/aarch64-linux-gnu"
 mkdir -p "${M}"/{build,kernel} "${R}/sys/module/panthor" \
 	"${R}/sys/devices/platform/soc@0/15000000.gpu/drm/card9" "${R}/mesa/gbm"
-touch "${R}/dev/dri/card9" "${R}/etc/default/grub"
+touch "${R}/dev/dri/card9" "${R}/etc/default/grub" "${R}/boot/grub/grubenv"
 for a in kernel/panthor.ko modules.dep modules.alias; do echo "original $a" >"${M}/${a}"; done
 bibliotecas=(libEGL_mesa.so.0.0.0 libGLX_mesa.so.0.0.0 libgbm.so.1.0.0 gbm/dri_gbm.so
 	libvulkan_panfrost.so libRusticlOpenCL.so.1.0.0)
