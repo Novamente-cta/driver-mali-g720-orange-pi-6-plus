@@ -136,11 +136,26 @@ static void crear_destino(int muestras)
 	glEnable(GL_DEPTH_TEST);
 }
 
+/* Pinta todo de otro color: si el dibujo siguiente se pierde, no queda a la vista el anterior. */
+static void borrar_rastros(void)
+{
+	const GLuint capas[] = { resuelto, destino };
+
+	glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
+	for (size_t i = 0; i < sizeof(capas) / sizeof(capas[0]); i++) {
+		glBindFramebuffer(GL_FRAMEBUFFER, capas[i]);
+		glClear(GL_COLOR_BUFFER_BIT);
+	}
+	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	glFinish();
+}
+
 /* Dibuja la escena y termina la pasada cada «tanda» objetos. */
 static void dibujar(int objetos, int divisiones, int tanda, GLint lugar, uint32_t *imagen)
 {
 	int filas = (objetos + COLUMNAS - 1) / COLUMNAS;
 
+	borrar_rastros();
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	for (int i = 0; i < objetos; i++) {
 		glUniform4f(lugar, ((float)(i % COLUMNAS) + 0.5f) * 2.0f / COLUMNAS - 1.0f,

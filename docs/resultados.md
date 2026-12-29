@@ -1,5 +1,31 @@
 # Resultados medidos
 
+## Dibujar por partes: cuándo falla (29/12/2026)
+
+Módulo 1.0.0. `pruebas/poca_memoria.c` baja el límite a 12 MiB y `geometria_gl 1500 24 4 0` se mide con prioridades distintas.
+
+| Prioridad de la prueba | Qué más usaba la GPU | Corridas con falla |
+| --- | --- | --- |
+| Normal | El escritorio, casi quieto | 5 de 6 |
+| Alta o máxima | El escritorio, casi quieto | **0 de 36** |
+| Alta las dos | Otra prueba igual, a la vez | 5 de 6 |
+| Una alta y otra máxima | Una a la otra | 0 de 6 |
+| Alta | Seis programas con prioridad normal | 2 de 8 |
+| Alta, 20 cuadros | Dos programas con prioridad normal | 2 de 5 |
+| Alta, 20 cuadros | Un programa con prioridad alta | 3 de 5 |
+| Alta, 20 cuadros | Un programa con prioridad máxima | 1 de 5 |
+| Baja | El escritorio, casi quieto | 6 de 6 |
+
+Depende de lo que pase en la GPU mientras se dibuja por partes. El turno que el planificador reparte entre programas de
+igual prioridad es la pista más fuerte, pero no explica las fallas con prioridad alta y otros programas de prioridad normal o máxima: **la causa sigue abierta**.
+
+**Subir la prioridad no es un arreglo.** Una prueba con prioridad alta que se cuelga deja esperando a los demás: el kernel
+canceló trabajos del compositor y de otra aplicación, y se cerró la sesión gráfica. La placa siguió encendida y, al volver a
+entrar, la GPU no registró más fallas. Con el límite de 1 GiB esto no apareció en el uso normal.
+
+El driver nuevo quedó fijo con `fijar`. La entrada de GRUB es válida y los 12 archivos originales no cambiaron. El primer
+arranque elegido solo todavía no se hizo.
+
 ## Tercer arranque: OpenGL 4.6 sin variables y 600 a 1000 MHz (29/12/2026)
 
 Módulo 1.0.0 y Mesa con 27 parches, ya instalados. Lo que antes se había simulado quedó igual en un arranque real. Son

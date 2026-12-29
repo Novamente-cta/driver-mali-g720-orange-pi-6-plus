@@ -102,7 +102,7 @@ El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_prot
 
 Un dibujo que llena 1 GiB de geometría obliga a la GPU a dibujar por partes, y eso a veces falla: el programa pierde su
 contexto gráfico. Con los 128 MiB que trae Mesa pasaba en páginas web con mucho 3D. La medida está en
-[docs/resultados.md](docs/resultados.md).
+[docs/resultados.md](docs/resultados.md). La causa exacta sigue abierta: sólo se vio cuando otro programa usa la GPU a la vez.
 
 ### Probar Mesa sin instalarla
 
