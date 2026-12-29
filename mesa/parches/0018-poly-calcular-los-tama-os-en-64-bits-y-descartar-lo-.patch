@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:56:02 +0000
+Subject: [PATCH 18/19] =?UTF-8?q?poly:=20calcular=20los=20tama=C3=B1os=20e?=
+ =?UTF-8?q?n=2064=20bits=20y=20descartar=20lo=20que=20no=20entra?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+El tamaño del búfer de vértices daba la vuelta en dibujos grandes: la
+reserva salía bien y los sombreadores escribían fuera. Los parches cuyos
+puntos no entraban se dibujaban con los de otros parches.
+
+---
+ src/poly/cl/tessellator.h |  9 +++++++
+ src/poly/geometry.h       | 50 +++++++++++++++++++++++++++++++--------
+ 2 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/src/poly/cl/tessellator.h b/src/poly/cl/tessellator.h
+index f4aae438..03806820 100644
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -203,6 +203,15 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+ 
+    uint32_t elsize_B = sizeof(struct poly_tess_point);
+    uint32_t alloc_B = poly_heap_alloc_patch_offs(p->heap, elsize_B * count, 16);
++
++#ifdef POLY_HEAP_SINK_SIZE_B
++   /* The indices of this patch are part of the draw already, and all the patches
++    * that end up in the sink overwrite each other. Drop the draw.
++    */
++   if (alloc_B == p->heap->size)
++      p->out_draws[1] = 0;
++#endif
++
+    uint32_t alloc_el = alloc_B / elsize_B;
+ 
+    p->coord_allocs[patch] = alloc_el;
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index b7e032b1..9c804e6f 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -158,7 +158,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
+  * neither fault nor abort, either of which would lose the whole context.
+  */
+ static inline uint
+-poly_heap_try_alloc_offs(global struct poly_heap *heap, uint size_B,
++poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+                          uint align_B)
+ {
+ #ifdef POLY_HEAP_SINK_SIZE_B
+@@ -167,7 +167,7 @@ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint size_B,
+ 
+    volatile global atomic_uint *bottom =
+       (volatile global atomic_uint *)(&heap->bottom);
+-   const uint reserve_B = size_B + align_B;
++   const uint reserve_B = (uint)size_B + align_B;
+    const uint offs = atomic_fetch_add(bottom, reserve_B);
+ 
+    if (offs > heap->size || heap->size - offs < reserve_B) {
+@@ -418,6 +418,20 @@ poly_geometry_params_set_draw(struct poly_geometry_params *p,
+       shape, max_indices, prim_per_instance, instance_count);
+ }
+ 
++/* Whether the counters of a draw, and the size of its index buffer, fit in 32
++ * bits.
++ */
++static inline bool
++poly_gs_draw_fits(enum mesa_prim prim, uint32_t max_indices,
++                  uint32_t vertex_count, uint32_t instance_count)
++{
++   const uint64_t prims =
++      (uint64_t)u_decomposed_prims_for_vertices(prim, vertex_count) *
++      instance_count;
++
++   return prims <= (0xffffffffu / 4) / (max_indices ? max_indices : 1);
++}
++
+ /* TCS shared memory layout:
+  *
+  *    vec4 vs_outputs[VERTICES_IN_INPUT_PATCH][TOTAL_VERTEX_OUTPUTS];
+@@ -435,13 +449,22 @@ poly_tcs_in_offs_el(uint vtx, gl_varying_slot location,
+    return base + offs;
+ }
+ 
+-static inline uint
++static inline uint64_t
+ poly_tcs_in_size(uint32_t vertex_count, uint32_t instance_count,
+                  uint64_t crosslane_vs_out_mask)
+ {
+-   uint32_t vertices_in_patch =
+-      align(vertex_count, POLY_SW_VS_INSTANCE_ALIGN) * instance_count;
+-   return vertices_in_patch * util_bitcount64(crosslane_vs_out_mask) * 16;
++   const uint64_t aligned_count =
++      ((uint64_t)vertex_count + POLY_SW_VS_INSTANCE_ALIGN - 1) /
++      POLY_SW_VS_INSTANCE_ALIGN * POLY_SW_VS_INSTANCE_ALIGN;
++   const uint64_t vertices = aligned_count * instance_count;
++
++   /* Shaders index vertices with 32 bits. Saturate so that callers fail to
++    * allocate, instead of getting a buffer that's too small.
++    */
++   if (vertices > 0xffffffffu)
++      return 0xffffffffffffull;
++
++   return vertices * util_bitcount64(crosslane_vs_out_mask) * 16;
+ }
+ 
+ /*
+@@ -722,14 +745,15 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+    }
+ 
+    /* We need to allocate VS and GS count buffers, do so now */
+-   uint vertex_buffer_size =
++   const uint64_t vertex_buffer_size =
+       poly_tcs_in_size(vertex_count, instance_count, vs_outputs);
+ 
+-   bool out_of_memory = false;
++   bool out_of_memory =
++      !poly_gs_draw_fits(prim, max_indices, vertex_count, instance_count);
+ 
+    if (is_prefix_summing) {
+       const uint offs = poly_heap_try_alloc_offs(
+-         heap, p->input_primitives * p->count_buffer_stride, 16);
++         heap, (uint64_t)p->input_primitives * p->count_buffer_stride, 16);
+ 
+       out_of_memory |= offs == POLY_HEAP_ALLOC_FAILED;
+       p->count_buffer = (global uint *)(heap->base + offs);
+@@ -743,7 +767,8 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+ 
+    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+       const uint32_t index_offset =
+-         poly_heap_try_alloc_offs(heap, p->draw.index_count * 4, 16);
++         poly_heap_try_alloc_offs(
++            heap, (uint64_t)p->draw.index_count * 4, 16);
+       out_of_memory |= index_offset == POLY_HEAP_ALLOC_FAILED;
+       p->draw.first_index = index_offset / 4;
+       p->output_index_buffer = (global uint *)(heap->base + index_offset);
+@@ -757,6 +782,11 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
+       p->draw.index_count = 0;
+       p->draw.instance_count = 0;
+       p->draw.first_index = 0;
++
++      /* Shaders may still load from these, even if they ignore the result */
++      vp->output_buffer = (uintptr_t)(heap->base + heap->size);
++      if (is_prefix_summing)
++         p->count_buffer = (global uint *)(heap->base + heap->size);
+    }
+ }
+ 

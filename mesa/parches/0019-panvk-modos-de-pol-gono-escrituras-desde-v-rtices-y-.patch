@@ -1,0 +1,866 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:56:02 +0000
+Subject: [PATCH 19/19] =?UTF-8?q?panvk:=20modos=20de=20pol=C3=ADgono,=20es?=
+ =?UTF-8?q?crituras=20desde=20v=C3=A9rtices=20y=20alfa=20a=20uno?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Mali sólo rellena polígonos y, hasta v12, sombrea vértices de forma
+especulativa. Las dos cosas pasan por la geometría: un sombreador de paso
+emite líneas o puntos, y los vértices que escriben memoria corren una sola
+vez, como cómputo.
+
+El renderizado condicional predica ahora los parámetros de los dibujos
+emulados: los núcleos de libpoly corrían igual, sobre memoria sin escribir.
+
+Compilado y grabado contra el simulador; todavía no corrió en una GPU.
+
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |   3 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 160 ++++++++---
+ src/panfrost/vulkan/meson.build               |   1 +
+ src/panfrost/vulkan/panvk_shader.h            |  17 ++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  21 ++
+ .../vulkan/panvk_vX_nir_lower_polygon_mode.c  | 265 ++++++++++++++++++
+ .../vulkan/panvk_vX_physical_device.c         |  15 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         |  55 +++-
+ 8 files changed, 490 insertions(+), 47 deletions(-)
+ create mode 100644 src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 15d96ef8..8652e0e7 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -961,6 +961,9 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+        dev->vk.enabled_features.geometryShader ||
+        dev->vk.enabled_features.tessellationShader ||
+        dev->vk.enabled_features.transformFeedback ||
++       dev->vk.enabled_features.fillModeNonSolid ||
++       (PANVK_EMULATE_VERTEX_STORES &&
++        dev->vk.enabled_features.vertexPipelineStoresAndAtomics) ||
+        PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
+ 
+    switch (subqueue) {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index c2e24097..7f280a68 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -765,6 +765,18 @@ tess_flips_winding(const struct panvk_cmd_buffer *cmdbuf)
+ /* Fill the parameters shared by the tessellation shaders and the tessellator.
+  * What depends on the size of an indirect draw is set by the GPU.
+  */
++/* Shaders use 32-bit offsets into the buffers of a draw */
++static struct pan_ptr
++alloc_poly_mem(struct panvk_cmd_buffer *cmdbuf, uint64_t size, unsigned align)
++{
++   if (size > UINT32_MAX) {
++      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return (struct pan_ptr){0};
++   }
++
++   return panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, align);
++}
++
+ static VkResult
+ prepare_tess(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_draw_info *draw)
+@@ -826,9 +838,13 @@ prepare_tess(struct panvk_cmd_buffer *cmdbuf,
+       const uint32_t unrolled = MIN2((uint64_t)patches * draw->instance.count,
+                                      PANLIB_MAX_PATCHES);
+ 
+-      struct pan_ptr outputs = panvk_cmd_alloc_dev_mem(
+-         cmdbuf, desc, (uint64_t)patches * draw->instance.count *
+-                          tcs->tess.output_stride_B, 16);
++      /* The count of invocations has to fit too, no matter the stride */
++      const uint64_t invocations = (uint64_t)patches * draw->instance.count;
++      struct pan_ptr outputs = alloc_poly_mem(
++         cmdbuf,
++         invocations > UINT32_MAX ? UINT64_MAX
++                                  : invocations * tcs->tess.output_stride_B,
++         16);
+       struct pan_ptr counts = panvk_cmd_alloc_dev_mem(
+          cmdbuf, desc, unrolled * 2 * sizeof(uint32_t), 8);
+       if (!outputs.gpu || !counts.gpu)
+@@ -884,17 +900,17 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+                                            range_el, draw->index.offset,
+                                            draw->index.index_size,
+                                            PAN_SHADER_OOB_ADDRESS);
+-      vp->index_buffer_range_el = range_el;
++      vp->index_buffer_range_el =
++         poly_index_buffer_range_el(range_el, draw->index.offset);
+    }
+ 
+    if (!draw->indirect.buffer_dev_addr) {
+       poly_vertex_params_set_draw(vp, draw->vertex.count, draw->instance.count);
+ 
+-      const uint32_t vb_size =
++      const uint64_t vb_size =
+          poly_tcs_in_size(draw->vertex.count, draw->instance.count,
+                           vs->info.outputs_written);
+-      struct pan_ptr vb =
+-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, vb_size, 16);
++      struct pan_ptr vb = alloc_poly_mem(cmdbuf, vb_size, 16);
+       if (vb_size && !vb.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+@@ -970,9 +986,17 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+       poly_geometry_params_set_draw(gp, prim, gsi->shape, gsi->max_indices,
+                                     draw->vertex.count, draw->instance.count);
+ 
++      if (!poly_gs_draw_fits(prim, gsi->max_indices, draw->vertex.count,
++                             draw->instance.count)) {
++         vk_command_buffer_set_error(&cmdbuf->vk,
++                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+-         struct pan_ptr gs_index_buffer = panvk_cmd_alloc_dev_mem(
+-            cmdbuf, desc, gp->draw.index_count * poly_gs_index_size(gsi->shape),
++         struct pan_ptr gs_index_buffer = alloc_poly_mem(
++            cmdbuf,
++            (uint64_t)gp->draw.index_count * poly_gs_index_size(gsi->shape),
+             poly_gs_index_size(gsi->shape));
+          if (!gs_index_buffer.gpu)
+             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -1028,10 +1052,12 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+       if (!gsi->prefix_sum)
+          count_buffer_size = gp->count_buffer_stride;
+       else if (!indirect_draw)
+-         count_buffer_size = gp->input_primitives * gp->count_buffer_stride;
++         count_buffer_size =
++            (uint64_t)gp->input_primitives * gp->count_buffer_stride;
+ 
+-      gp->count_buffer = panvk_cmd_alloc_dev_mem(cmdbuf, desc,
+-                                                 count_buffer_size, 4).gpu;
++      gp->count_buffer = alloc_poly_mem(cmdbuf, count_buffer_size, 4).gpu;
++      if (count_buffer_size && !gp->count_buffer)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+ 
+    struct pan_ptr gp_mem =
+@@ -1046,6 +1072,7 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+ 
+ struct panvk_passthrough_gs_key {
+    enum panvk_meta_object_key_type type;
++   VkPolygonMode polygon_mode;
+    /* TODO: we could bake the FS noperspective varyings mask into the
+     * passthrough GS and avoid the dynamic noperspective path */
+    struct poly_passthrough_gs_key inner;
+@@ -1115,20 +1142,14 @@ prepare_empty_fs(struct panvk_cmd_buffer *cmdbuf)
+ }
+ 
+ static VkResult
+-get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+-                   const struct panvk_draw_info *draw,
++get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim,
++                   VkPolygonMode polygon_mode,
+                    struct panvk_shader **shader_out)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    const struct panvk_shader *vs =
+       panvk_gfx_state_get_pre_gs(&cmdbuf->state.gfx);
+    const struct panvk_shader_variant *vs_variant = panvk_sw_vs_variant(vs);
+-   const enum mesa_prim prim =
+-      vs->vk.stage == MESA_SHADER_TESS_EVAL
+-         ? panvk_tess_info_prim(
+-              panvk_gfx_state_get_tess_info(&cmdbuf->state.gfx))
+-         : draw->prim;
+-
+    uint32_t xfb_outputs = vs->xfb.info ? vs->xfb.info->output_count : 0;
+ 
+    struct panvk_passthrough_gs_key *key;
+@@ -1138,6 +1159,7 @@ get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+ 
+    *key = (struct panvk_passthrough_gs_key) {
+       .type = PANVK_META_OBJECT_KEY_PASSTHROUGH_GS,
++      .polygon_mode = polygon_mode,
+       .inner = {
+          .prim = u_decomposed_prim(prim),
+          .outputs = vs_variant->info.outputs_written,
+@@ -1182,6 +1204,9 @@ get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+ 
+    poly_nir_passthrough_gs(&b, &key->inner);
+ 
++   /* The primitive ID is that of the polygon, not of its lines or points */
++   panvk_per_arch(nir_lower_polygon_mode)(b.shader, polygon_mode, true);
++
+    struct panvk_shader *shader;
+    VkResult result = panvk_per_arch(create_shader)(dev, b.shader, &shader);
+    if (result != VK_SUCCESS)
+@@ -1199,8 +1224,9 @@ get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
+-/* XFB is only implemented for GS, so if the application uses a VS or TES with
+- * XFB but does not use a GS, we need to insert a passthrough GS. */
++/* A few features are only implemented for GS. If the application uses them
++ * without having one, we need to insert a passthrough GS.
++ */
+ static VkResult
+ prepare_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+                        const struct panvk_draw_info *draw)
+@@ -1218,11 +1244,38 @@ prepare_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+     * and whether xfb is active */
+    bool needs_gs = xfb_outputs != 0 || PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
+ 
++   const struct vk_rasterization_state *rs =
++      &cmdbuf->vk.dynamic_graphics_state.rs;
++   const enum mesa_prim prim =
++      pre_gs->vk.stage == MESA_SHADER_TESS_EVAL
++         ? panvk_tess_info_prim(
++              panvk_gfx_state_get_tess_info(&cmdbuf->state.gfx))
++         : draw->prim;
++   VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
++
++   /* These need the software variant, which is only there if they were known to
++    * be possible when compiling. Internal shaders don't have it. TODO: GS and
++    * multiview.
++    */
++   if (panvk_sw_vs_variant(pre_gs)->info.stage == MESA_SHADER_COMPUTE &&
++       !cmdbuf->state.gfx.render.view_mask) {
++      if (u_reduced_prim(prim) == MESA_PRIM_TRIANGLES &&
++          !rs->rasterizer_discard_enable && xfb_outputs == 0)
++         polygon_mode = rs->polygon_mode;
++
++      needs_gs |= polygon_mode != VK_POLYGON_MODE_FILL;
++
++      /* The hardware shades vertices speculatively, and more than once */
++      needs_gs |= PANVK_EMULATE_VERTEX_STORES &&
++                  panvk_hw_vs_variant(pre_gs)->info.writes_global;
++   }
++
+    /* The passthrough GS is specialized for the primitive and for the shader
+     * that comes before it, and both may change between draws. */
+    struct panvk_shader *passthrough_gs = NULL;
+    if (needs_gs) {
+-      VkResult result = get_passthrough_gs(cmdbuf, draw, &passthrough_gs);
++      VkResult result =
++         get_passthrough_gs(cmdbuf, prim, polygon_mode, &passthrough_gs);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+@@ -3642,15 +3695,20 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
+-/* Turn an indexed draw into the equivalent indirect one */
++/* Turn a draw into the equivalent indirect one */
+ static struct panvk_draw_info
+ make_draw_indirect(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ {
+-   assert(draw.index.index_size);
+    if (draw.indirect.buffer_dev_addr)
+       return draw;
+ 
+-   const VkDrawIndexedIndirectCommand cmd = {
++   const VkDrawIndirectCommand cmd = {
++      .vertexCount = draw.vertex.count,
++      .instanceCount = draw.instance.count,
++      .firstVertex = draw.vertex.base,
++      .firstInstance = draw.instance.base,
++   };
++   const VkDrawIndexedIndirectCommand indexed_cmd = {
+       .indexCount = draw.vertex.count,
+       .instanceCount = draw.instance.count,
+       .firstIndex = draw.index.offset,
+@@ -3659,7 +3717,10 @@ make_draw_indirect(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    };
+ 
+    draw.indirect.buffer_dev_addr =
+-      panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
++      draw.index.index_size
++         ? panvk_cmd_upload_dev_mem(cmdbuf, desc, &indexed_cmd,
++                                    sizeof(indexed_cmd), 4).gpu
++         : panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
+    draw.indirect.draw_count = 1;
+    draw.indirect.stride = 0;
+ 
+@@ -4734,8 +4795,10 @@ cmd_draw_single(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_draw(cmdbuf, &draw);
+ }
+ 
+-/* Copy the parameters of one of the draws of an indirect count draw, or empty
+- * ones if it's past the count.
++/* Copy the parameters of one of the draws of an indirect draw, or empty ones if
++ * it's past the count or conditional rendering discards it. Predicating the
++ * dispatches isn't enough: libpoly would go through memory that the skipped
++ * shaders never wrote.
+  */
+ static uint64_t
+ predicate_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+@@ -4754,11 +4817,15 @@ predicate_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+    struct cs_index remaining = cs_scratch_reg32(b, 4);
+    struct cs_index max_count = cs_scratch_reg32(b, 5);
+ 
+-   cs_move64_to(b, in_addr, draw->indirect.count_buffer_dev_addr);
+-   cs_load32_to(b, remaining, in_addr, 0);
+-   cs_move32_to(b, max_count, draw->indirect.draw_count);
+-   cs_umin32(b, remaining, remaining, max_count);
+-   cs_add_imm32(b, remaining, remaining, -(int32_t)index);
++   if (draw->indirect.count_buffer_dev_addr) {
++      cs_move64_to(b, in_addr, draw->indirect.count_buffer_dev_addr);
++      cs_load32_to(b, remaining, in_addr, 0);
++      cs_move32_to(b, max_count, draw->indirect.draw_count);
++      cs_umin32(b, remaining, remaining, max_count);
++      cs_add_imm32(b, remaining, remaining, -(int32_t)index);
++   } else {
++      cs_move32_to(b, remaining, 1);
++   }
+ 
+    cs_move64_to(b, in_addr, draw->indirect.buffer_dev_addr +
+                                (uint64_t)index * draw->indirect.stride);
+@@ -4767,9 +4834,12 @@ predicate_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+    for (unsigned i = 0; i < words; i++)
+       cs_move32_to(b, cs_scratch_reg32(b, 6 + i), 0);
+ 
+-   cs_if(b, MALI_CS_CONDITION_GREATER, remaining) {
+-      for (unsigned i = 0; i < words; i++)
+-         cs_load32_to(b, cs_scratch_reg32(b, 6 + i), in_addr, i * 4);
++   panvk_cond_render(cmdbuf, b) {
++      cs_if(b, MALI_CS_CONDITION_GREATER, remaining) {
++         for (unsigned i = 0; i < words; i++)
++            cs_load32_to(b, cs_scratch_reg32(b, 6 + i), in_addr, i * 4);
++      }
++      /* Also ends the inner block, they can't end at the same instruction */
+       cs_flush_loads(b);
+    }
+ 
+@@ -4789,13 +4859,21 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    const bool emulated =
+       cmdbuf->state.gfx.gs.shader || cmdbuf->state.gfx.tes.shader;
+ 
+-   if (!emulated || !draw.indirect.buffer_dev_addr ||
+-       (draw.indirect.draw_count == 1 &&
+-        !draw.indirect.count_buffer_dev_addr)) {
++   const bool predicated = draw.indirect.count_buffer_dev_addr ||
++                           cmdbuf->state.cond_render.enabled ||
++                           cmdbuf->state.cond_render.inherited;
++
++   if (!emulated ||
++       (!predicated && (!draw.indirect.buffer_dev_addr ||
++                        draw.indirect.draw_count == 1))) {
+       cmd_draw_single(cmdbuf, draw);
+       return;
+    }
+ 
++   draw = make_draw_indirect(cmdbuf, draw);
++   if (!draw.indirect.buffer_dev_addr)
++      return;
++
+    /* Each draw needs its own set of dispatches */
+    for (uint32_t i = 0; i < draw.indirect.draw_count; i++) {
+       struct panvk_draw_info single = draw;
+@@ -4804,7 +4882,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       single.indirect.draw_count = 1;
+       single.indirect.count_buffer_dev_addr = 0;
+ 
+-      if (draw.indirect.count_buffer_dev_addr) {
++      if (predicated) {
+          single.indirect.buffer_dev_addr =
+             predicate_indirect_draw(cmdbuf, &draw, i);
+          if (!single.indirect.buffer_dev_addr)
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 6e60753a..9ef3ae6f 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -138,6 +138,7 @@ common_per_arch_files = [
+   'panvk_vX_image_view.c',
+   'panvk_vX_nir_lower_descriptors.c',
+   'panvk_vX_nir_lower_input_attachment_loads.c',
++  'panvk_vX_nir_lower_polygon_mode.c',
+   'panvk_vX_nir_lower_raster.c',
+   'panvk_vX_sampler.c',
+   'panvk_vX_shader.c',
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 71737c61..8e4ebbed 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -143,6 +143,16 @@ static_assert((sizeof(struct panvk_common_sysvals_inner) %
+  */
+ #define PANVK_VARYING_SLOT_VIEWPORT_INDEX VARYING_SLOT_FOGC
+ 
++/* Up to v12, the hardware runs vertex shaders speculatively. Those that write to
++ * memory have to run as compute instead.
++ */
++#define PANVK_EMULATE_VERTEX_STORES (PAN_ARCH >= 10 && PAN_ARCH < 13)
++
++/* The front face is the counter-clockwise one, as seen by a shader */
++#define PANVK_POLYGON_CULL_FRONT_CCW BITFIELD_BIT(0)
++#define PANVK_POLYGON_CULL_FRONT     BITFIELD_BIT(1)
++#define PANVK_POLYGON_CULL_BACK      BITFIELD_BIT(2)
++
+ /* Only used by shaders that select a viewport */
+ struct panvk_viewport_entry {
+    float scale[3];
+@@ -215,6 +225,9 @@ struct panvk_graphics_sysvals {
+        * only be set for tri fans.
+        */
+       uint32_t provoking_vertex;
++
++      /* Mask of PANVK_POLYGON_CULL_*, for polygon modes other than fill */
++      uint32_t polygon_cull;
+    } poly;
+ 
+    struct {
+@@ -809,6 +822,10 @@ void panvk_per_arch(nir_lower_raster_outputs)(nir_shader *nir,
+ void panvk_per_arch(nir_lower_raster_inputs)(
+    nir_shader *nir, bool discard, const struct panvk_raster_info *info);
+ 
++bool panvk_per_arch(nir_lower_polygon_mode)(nir_shader *nir,
++                                            VkPolygonMode mode,
++                                            bool add_primitive_id);
++
+ void panvk_per_arch(nir_lower_descriptors)(
+    nir_shader *nir, struct panvk_device *dev,
+    const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index bccf911c..8853ee4b 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -1051,6 +1051,27 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+       set_gfx_sysval(cmdbuf, dirty_sysvals, poly.provoking_vertex, provoking);
+    }
+ 
++   if (dyn_gfx_state_dirty(cmdbuf, RS_CULL_MODE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_FRONT_FACE) ||
++       dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS)) {
++      const struct vk_dynamic_graphics_state *dyns =
++         &cmdbuf->vk.dynamic_graphics_state;
++
++      /* Shaders look at the area before the viewport transform, and a negative
++       * height mirrors it.
++       */
++      const bool ccw =
++         (dyns->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE) ^
++         (dyns->vp.viewports[0].height < 0.0f);
++
++      uint32_t cull = ccw ? PANVK_POLYGON_CULL_FRONT_CCW : 0;
++      if (dyns->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
++         cull |= PANVK_POLYGON_CULL_FRONT;
++      if (dyns->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
++         cull |= PANVK_POLYGON_CULL_BACK;
++      set_gfx_sysval(cmdbuf, dirty_sysvals, poly.polygon_cull, cull);
++   }
++
+    if (dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZATION_STREAM))
+       set_gfx_sysval(cmdbuf, dirty_sysvals, poly.rasterization_stream,
+                      cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream);
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c b/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
+new file mode 100644
+index 00000000..ed1b0d72
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_polygon_mode.c
+@@ -0,0 +1,265 @@
++/*
++ * Copyright © 2026 Novamente
++ * SPDX-License-Identifier: MIT
++ */
++
++/* VK_POLYGON_MODE_LINE and VK_POLYGON_MODE_POINT.
++ *
++ * Mali only fills polygons. This pass makes geometry shaders output the edges or
++ * the vertices of each triangle instead. The rasterizer never gets to see a
++ * polygon, so we also have to cull here.
++ */
++
++#include "nir_builder.h"
++#include "nir_builtin_builder.h"
++
++#include "panvk_device.h"
++#include "panvk_shader.h"
++
++#define VERTS_PER_TRIANGLE 3
++
++struct output_slot {
++   /* Components that are written */
++   uint8_t mask;
++   nir_io_semantics sem;
++   unsigned offset;
++   nir_alu_type type;
++
++   /* The last vertices of the strip, the current one goes last */
++   nir_variable *vars[VERTS_PER_TRIANGLE][4];
++};
++
++struct lower_ctx {
++   VkPolygonMode mode;
++   struct output_slot slots[NUM_TOTAL_VARYING_SLOTS];
++
++   /* Vertices since the start of the strip */
++   nir_variable *count;
++
++   /* Input primitive ID if the shader doesn't output one, or NULL */
++   nir_def *primitive_id;
++};
++
++static nir_def *
++load_slot(nir_builder *b, const struct output_slot *slot, unsigned vertex,
++          unsigned comp)
++{
++   return slot->vars[vertex][comp]
++             ? nir_load_var(b, slot->vars[vertex][comp])
++             : nir_imm_float(b, comp == 3 ? 1.0 : 0.0);
++}
++
++static bool
++capture_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct lower_ctx *ctx = data;
++
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   const unsigned offset = nir_src_as_uint(*nir_get_io_offset_src(intr));
++   const unsigned first_comp = nir_intrinsic_component(intr);
++   nir_def *value = intr->src[0].ssa;
++   struct output_slot *slot = &ctx->slots[sem.location + offset];
++
++   slot->sem = sem;
++   slot->offset = offset;
++   slot->type = nir_intrinsic_src_type(intr);
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
++      const unsigned c = first_comp + i;
++
++      if (!slot->vars[0][c]) {
++         for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++) {
++            slot->vars[v][c] = nir_local_variable_create(
++               b->impl, glsl_uintN_t_type(value->bit_size), "polygon_vertex");
++         }
++         slot->mask |= BITFIELD_BIT(c);
++      }
++
++      nir_store_var(b, slot->vars[VERTS_PER_TRIANGLE - 1][c],
++                    nir_channel(b, value, i), 0x1);
++   }
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static nir_def *
++is_culled(nir_builder *b, const struct lower_ctx *ctx, nir_def *odd)
++{
++   const struct output_slot *pos = &ctx->slots[VARYING_SLOT_POS];
++   nir_def *verts[VERTS_PER_TRIANGLE];
++
++   /* The sign of this determinant is the one of the area in normalized device
++    * coordinates, and it's also right for polygons that go behind the viewer.
++    */
++   for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++) {
++      verts[v] = nir_vec3(b, load_slot(b, pos, v, 0), load_slot(b, pos, v, 1),
++                          load_slot(b, pos, v, 3));
++   }
++   nir_def *area = nir_fdot3(b, verts[0], nir_cross3(b, verts[1], verts[2]));
++
++   /* Every other triangle of a strip has the opposite order */
++   area = nir_bcsel(b, odd, nir_fneg(b, area), area);
++
++   nir_def *flags = load_sysval(b, graphics, 32, poly.polygon_cull);
++   nir_def *ccw = nir_test_mask(b, flags, PANVK_POLYGON_CULL_FRONT_CCW);
++   nir_def *front = nir_bcsel(b, ccw, nir_flt_imm(b, area, 0.0),
++                              nir_fgt_imm(b, area, 0.0));
++
++   return nir_bcsel(b, front,
++                    nir_test_mask(b, flags, PANVK_POLYGON_CULL_FRONT),
++                    nir_test_mask(b, flags, PANVK_POLYGON_CULL_BACK));
++}
++
++static void
++emit_vertex(nir_builder *b, const struct lower_ctx *ctx, unsigned vertex)
++{
++   nir_def *last_provokes =
++      nir_ieq_imm(b, load_sysval(b, graphics, 32, poly.provoking_vertex),
++                  VERTS_PER_TRIANGLE - 1);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->slots); i++) {
++      const struct output_slot *slot = &ctx->slots[i];
++
++      /* The whole polygon has a single provoking vertex. Integers are always
++       * flat. We can't know about floats, those take the provoking vertex of
++       * each line or point.
++       */
++      const bool flat =
++         nir_alu_type_get_base_type(slot->type) != nir_type_float;
++
++      u_foreach_bit(c, slot->mask) {
++         nir_def *value =
++            flat ? nir_bcsel(b, last_provokes,
++                             load_slot(b, slot, VERTS_PER_TRIANGLE - 1, c),
++                             load_slot(b, slot, 0, c))
++                 : load_slot(b, slot, vertex, c);
++
++         nir_store_output(b, value, nir_imm_int(b, slot->offset),
++                          .component = c, .src_type = slot->type,
++                          .io_semantics = slot->sem);
++      }
++   }
++
++   if (ctx->primitive_id) {
++      nir_store_output(b, ctx->primitive_id, nir_imm_int(b, 0),
++                       .src_type = nir_type_int32,
++                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
++                       .io_semantics.num_slots = 1);
++   }
++
++   nir_emit_vertex(b, 0);
++}
++
++static bool
++lower_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct lower_ctx *ctx = data;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   if (intr->intrinsic == nir_intrinsic_end_primitive) {
++      nir_store_var(b, ctx->count, nir_imm_int(b, 0), 0x1);
++      nir_instr_remove(&intr->instr);
++      return true;
++   }
++
++   if (intr->intrinsic != nir_intrinsic_emit_vertex)
++      return false;
++
++   nir_def *count = nir_load_var(b, ctx->count);
++
++   nir_push_if(b, nir_uge_imm(b, count, VERTS_PER_TRIANGLE - 1));
++   {
++      nir_def *odd = nir_test_mask(b, count, 1);
++
++      nir_push_if(b, nir_inot(b, is_culled(b, ctx, odd)));
++      {
++         for (unsigned v = 0; v < VERTS_PER_TRIANGLE; v++)
++            emit_vertex(b, ctx, v);
++
++         if (ctx->mode == VK_POLYGON_MODE_LINE) {
++            emit_vertex(b, ctx, 0);
++            nir_end_primitive(b, 0);
++         }
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->slots); i++) {
++      const struct output_slot *slot = &ctx->slots[i];
++
++      u_foreach_bit(c, slot->mask) {
++         for (unsigned v = 0; v < VERTS_PER_TRIANGLE - 1; v++) {
++            nir_store_var(b, slot->vars[v][c],
++                          nir_load_var(b, slot->vars[v + 1][c]), 0x1);
++         }
++      }
++   }
++
++   nir_store_var(b, ctx->count, nir_iadd_imm(b, count, 1), 0x1);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++/* Runs on geometry shaders after lowering I/O. Transform feedback captures the
++ * original triangles, so shaders that use it have to stay as they are.
++ */
++bool
++panvk_per_arch(nir_lower_polygon_mode)(nir_shader *nir, VkPolygonMode mode,
++                                       bool add_primitive_id)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++
++   assert(nir->info.stage == MESA_SHADER_GEOMETRY);
++
++   if ((mode != VK_POLYGON_MODE_LINE && mode != VK_POLYGON_MODE_POINT) ||
++       nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP ||
++       nir->xfb_info != NULL)
++      return false;
++
++   struct lower_ctx *ctx = rzalloc(NULL, struct lower_ctx);
++   ctx->mode = mode;
++   ctx->count =
++      nir_local_variable_create(impl, glsl_uint_type(), "polygon_count");
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_store_var(&b, ctx->count, nir_imm_int(&b, 0), 0x1);
++   nir_def *primitive_id = nir_load_primitive_id(&b);
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, capture_output,
++            nir_metadata_control_flow, ctx);
++
++   if (add_primitive_id && !ctx->slots[VARYING_SLOT_PRIMITIVE_ID].mask) {
++      ctx->primitive_id = primitive_id;
++      nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
++   }
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_emit, nir_metadata_none,
++            ctx);
++   ralloc_free(ctx);
++
++   const unsigned triangles =
++      nir->info.gs.vertices_out -
++      MIN2(nir->info.gs.vertices_out, VERTS_PER_TRIANGLE - 1);
++
++   if (mode == VK_POLYGON_MODE_LINE) {
++      nir->info.gs.output_primitive = MESA_PRIM_LINE_STRIP;
++      nir->info.gs.vertices_out = triangles * (VERTS_PER_TRIANGLE + 1);
++      nir->info.gs.uses_end_primitive = true;
++   } else {
++      nir->info.gs.output_primitive = MESA_PRIM_POINTS;
++      nir->info.gs.vertices_out = triangles * VERTS_PER_TRIANGLE;
++      nir->info.gs.uses_end_primitive = false;
++   }
++
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_opt_dce);
++   return true;
++}
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 1d53634f..90a150a7 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -326,11 +326,12 @@ panvk_per_arch(get_physical_device_features)(
+       .drawIndirectFirstInstance = true,
+       .depthClamp = true,
+       .depthBiasClamp = true,
+-      .fillModeNonSolid = false,
++      .fillModeNonSolid =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .depthBounds = false,
+       .wideLines = true,
+       .largePoints = true,
+-      .alphaToOne = false,
++      .alphaToOne = PAN_ARCH >= 10,
+       .multiViewport = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = has_texture_compression_etc2(device),
+@@ -339,8 +340,9 @@ panvk_per_arch(get_physical_device_features)(
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = false,
+       /* On v13+, the hardware isn't speculatively referencing to invalid
+-         indices anymore. */
++         indices anymore. Before that, those shaders run as compute. */
+       .vertexPipelineStoresAndAtomics =
++         (PANVK_EMULATE_VERTEX_STORES && instance->drirc.misc.enable_gs_xfb) ||
+          (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
+          instance->drirc.misc.force_enable_shader_atomics,
+       .fragmentStoresAndAtomics = true,
+@@ -1023,7 +1025,12 @@ panvk_per_arch(get_physical_device_properties)(
+       .mipmapPrecisionBits = 8,
+       /* Software limit. */
+       .maxDrawIndexedIndexValue = UINT32_MAX,
+-      .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
++      /* With emulated geometry, each draw has its own commands even if the
++       * count buffer skips it. Stick to the minimum of multiDrawIndirect.
++       */
++      .maxDrawIndirectCount = PAN_ARCH < 10                      ? 1
++                              : instance->drirc.misc.enable_gs_xfb ? UINT16_MAX
++                                                                   : UINT32_MAX,
+       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
+       .maxSamplerAnisotropy = 16,
+       .maxViewports = PAN_ARCH >= 10 ? PANVK_MAX_VIEWPORTS : 1,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 883342ed..92342f6e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -596,6 +596,17 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    pan_preprocess_nir(nir, PAN_ARCH);
+ }
+ 
++/* The polygon mode if it's known when compiling, or MAX_ENUM */
++static VkPolygonMode
++panvk_get_polygon_mode(const struct vk_graphics_pipeline_state *state)
++{
++   if (!state || !state->rs ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE))
++      return VK_POLYGON_MODE_MAX_ENUM;
++
++   return state->rs->polygon_mode;
++}
++
+ static void
+ panvk_hash_state(struct vk_physical_device *device,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -622,6 +633,20 @@ panvk_hash_state(struct vk_physical_device *device,
+          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+    }
+ 
++   /* These decide which variants there are */
++   const VkPolygonMode polygon_mode = panvk_get_polygon_mode(state);
++   _mesa_blake3_update(&blake3_ctx, &polygon_mode, sizeof(polygon_mode));
++
++   const bool features[] = {
++      enabled_features->shaderClipDistance,
++      enabled_features->shaderCullDistance,
++      enabled_features->multiViewport,
++      enabled_features->shaderOutputViewportIndex,
++      enabled_features->fillModeNonSolid,
++      enabled_features->vertexPipelineStoresAndAtomics,
++   };
++   _mesa_blake3_update(&blake3_ctx, features, sizeof(features));
++
+    _mesa_blake3_final(&blake3_ctx, blake3_out);
+ }
+ 
+@@ -1749,6 +1774,23 @@ panvk_save_distance_counts(const nir_shader *nir,
+    };
+ }
+ 
++/* Whether draws may have to insert a passthrough GS after this shader, for
++ * reasons other than transform feedback.
++ */
++static bool
++panvk_may_need_passthrough_gs(const struct panvk_device *dev,
++                              const nir_shader *nir,
++                              const struct vk_graphics_pipeline_state *state)
++{
++   const struct vk_features *features = &dev->vk.enabled_features;
++
++   return (features->fillModeNonSolid &&
++           panvk_get_polygon_mode(state) != VK_POLYGON_MODE_FILL) ||
++          (PANVK_EMULATE_VERTEX_STORES &&
++           features->vertexPipelineStoresAndAtomics &&
++           nir->info.writes_memory);
++}
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -1790,7 +1832,8 @@ panvk_compile_shader(struct panvk_device *dev,
+    case MESA_SHADER_VERTEX: {
+       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
+ 
+-      if (PANVK_DEBUG(FORCE_PASSTHROUGH_GS))
++      if (PANVK_DEBUG(FORCE_PASSTHROUGH_GS) ||
++          panvk_may_need_passthrough_gs(dev, info->nir, state))
+          next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
+ 
+       if (info->nir->xfb_info != NULL) {
+@@ -1955,7 +1998,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       /* Like for vertex shaders, transform feedback goes through a GS */
+       const bool needs_compute_tes =
+          (info->next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT) ||
+-         info->nir->xfb_info != NULL || PANVK_DEBUG(FORCE_PASSTHROUGH_GS);
++         info->nir->xfb_info != NULL || PANVK_DEBUG(FORCE_PASSTHROUGH_GS) ||
++         panvk_may_need_passthrough_gs(dev, info->nir, state);
+ 
+       panvk_lower_nir(dev, info->nir, info->set_layout_count,
+                       info->set_layouts, info->robustness, state,
+@@ -2059,6 +2103,13 @@ panvk_compile_shader(struct panvk_device *dev,
+       nir_assign_io_var_locations(main, nir_var_shader_out);
+       panvk_lower_nir_io(main);
+ 
++      /* Passthrough shaders take care of this on their own, without a state.
++       * TODO: dynamic polygon mode.
++       */
++      const VkPolygonMode polygon_mode = panvk_get_polygon_mode(state);
++      if (polygon_mode != VK_POLYGON_MODE_MAX_ENUM)
++         panvk_per_arch(nir_lower_polygon_mode)(main, polygon_mode, false);
++
+       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+       NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre,
+                &shader->gs.info);

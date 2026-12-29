@@ -20,17 +20,21 @@ jobs:
     container: ubuntu:26.04
     steps:
       - uses: actions/checkout@v4
-      - name: Guardar los paquetes ya armados
-        id: cache
+      - name: Guardar las compilaciones parciales
         uses: actions/cache@v4
         with:
-          path: paquetes
-          key: mesa-${{ hashFiles('mesa/construir.sh') }}
-      - name: Armar los paquetes
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: mesa/construir.sh paquetes
+          path: ccache
+          key: ccache-${{ hashFiles('mesa/**') }}
+          restore-keys: ccache-
+      - name: Armar Mesa
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/ccache
+        run: |
+          mesa/construir.sh salida
+          # Los artefactos no guardan enlaces simbólicos ni permisos.
+          tar -C salida -czf mesa-arm64.tar.gz .
       - uses: actions/upload-artifact@v4
         with:
           name: mesa-arm64
-          path: paquetes
+          path: mesa-arm64.tar.gz
           if-no-files-found: error

@@ -1,66 +1,70 @@
 #!/usr/bin/env bash
-# Arma los paquetes de Mesa para Ubuntu 26.04 ARM64 a partir de la versión oficial
-# y del empaquetado de Ubuntu. Pensado para un contenedor ubuntu:26.04 descartable.
+# Arma las bibliotecas de Mesa para Ubuntu 26.04 ARM64: la versión de desarrollo fijada
+# abajo más los parches de mesa/parches. Pensado para un contenedor ubuntu:26.04 descartable.
 #
 #   mesa/construir.sh <carpeta de salida>
+#
+# La salida no se instala: scripts/mali-g720 la copia a su propia carpeta y la superpone
+# a la del sistema sólo en el arranque de prueba.
 set -euo pipefail
 
-readonly MESA=26.3.3
-readonly MESA_SHA256=36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
-readonly EMPAQUETADO=26.3.2-2ubuntu1
-readonly EMPAQUETADO_SHA256=2a6d5d9f45a66773b981ac1e5b3aa5cc767a9773db04edcf11ce6cd450a42410
-readonly VERSION="${MESA}-1orangepi6plus1~26.04.1"
+readonly BASE=44a9ebbe9aaeace0453740a28a2db275d8d0604d
+readonly ORIGEN=https://gitlab.freedesktop.org/mesa/mesa.git
+readonly DESTINO=/usr/local/lib/mali-g720/mesa
+readonly LLVM=21
 
+repositorio=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 salida=$(realpath -m "${1:?falta la carpeta de salida}")
 [[ $(dpkg --print-architecture) == arm64 ]] || { echo "ERROR: hay que armarlo en ARM64" >&2; exit 1; }
-export DEBIAN_FRONTEND=noninteractive DEBFULLNAME="Novamente" DEBEMAIL="noreply@github.com"
+export DEBIAN_FRONTEND=noninteractive
 
 trabajo=$(mktemp -d)
 trap 'rm -rf "${trabajo}"' EXIT
-cd "${trabajo}"
 
 apt-get update
-apt-get install --yes --no-install-recommends ca-certificates curl devscripts equivs xz-utils
+apt-get install --yes --no-install-recommends \
+	bindgen binutils bison build-essential ca-certificates ccache cmake flex git glslang-tools \
+	"libclang-${LLVM}-dev" "libclang-cpp${LLVM}-dev" "libclc-${LLVM}-dev" "llvm-${LLVM}-dev" \
+	"libllvmspirvlib-${LLVM}-dev" libdisplay-info-dev libdrm-dev libelf-dev libexpat1-dev \
+	libglvnd-core-dev libudev-dev libwayland-dev libwayland-egl-backend-dev libx11-xcb-dev \
+	libxcb-dri3-dev libxcb-glx0-dev libxcb-keysyms1-dev libxcb-present-dev libxcb-randr0-dev \
+	libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxrandr-dev \
+	libxshmfence-dev libxxf86vm-dev libzstd-dev meson ninja-build pkgconf python3-mako \
+	python3-packaging python3-yaml rustc rustfmt spirv-tools zlib1g-dev
 
-curl -fsSLo mesa.tar.xz "https://archive.mesa3d.org/mesa-${MESA}.tar.xz"
-curl -fsSLo debian.tar.xz "https://archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_${EMPAQUETADO}.debian.tar.xz"
-sha256sum --check --strict <<<"${MESA_SHA256}  mesa.tar.xz
-${EMPAQUETADO_SHA256}  debian.tar.xz"
+git init --quiet "${trabajo}/mesa"
+cd "${trabajo}/mesa"
+git fetch --quiet --depth 1 "${ORIGEN}" "${BASE}"
+git checkout --quiet FETCH_HEAD
+git -c user.name=mali-g720 -c user.email=noreply@github.com am --quiet "${repositorio}"/mesa/parches/*.patch
 
-mkdir mesa
-tar -xf mesa.tar.xz -C mesa --strip-components=1
-tar -xf debian.tar.xz -C mesa
-cd mesa
+# Las bibliotecas se buscan entre ellas en la carpeta del driver, nunca en la del sistema.
+export LDFLAGS="-Wl,-rpath,${DESTINO}" PATH="/usr/lib/llvm-${LLVM}/bin:/usr/lib/ccache:${PATH}"
+opciones=(
+	--buildtype=release -Db_ndebug=true --prefix=/usr --libdir=lib
+	-Dplatforms=x11,wayland -Dglvnd=enabled -Dglx=dri -Degl=enabled -Dgbm=enabled
+	-Dgallium-drivers=panfrost,zink -Dvulkan-drivers=panfrost
+	-Dgallium-rusticl=true -Dgallium-rusticl-enable-drivers=panfrost
+	-Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dbuild-tests=false
+)
+meson setup armado "${opciones[@]}"
+ninja -C armado
+DESTDIR="${trabajo}/raiz" meson install -C armado --no-rebuild
 
-# OpenCL queda activo para esta GPU sin tener que exportar RUSTICL_ENABLE.
-sed -i 's/-Dgallium-rusticl=true/& -Dgallium-rusticl-enable-drivers=panfrost/' debian/rules
-grep -q 'rusticl-enable-drivers=panfrost' debian/rules
+raiz="${trabajo}/raiz/usr/lib"
+rm -rf "${salida}"
+install -d "${salida}/gbm" "${salida}/vulkan" "${salida}/drirc.d"
+cp "${raiz}"/libgallium-*.so "${raiz}/libvulkan_panfrost.so" "${salida}/"
+cp -P "${raiz}"/libEGL_mesa.so.0* "${raiz}"/libGLX_mesa.so.0* "${raiz}"/libgbm.so.1* \
+	"${raiz}"/libRusticlOpenCL.so.1* "${salida}/"
+cp "${raiz}/gbm/dri_gbm.so" "${salida}/gbm/"
+cp "${trabajo}"/raiz/usr/share/drirc.d/*.conf "${salida}/drirc.d/"
+find "${salida}" -type f -name '*.so*' -exec strip --strip-unneeded {} +
 
-# Venus es el driver de Vulkan para máquinas virtuales. Pide venus-protocol-dev, que
-# Ubuntu 26.04 no tiene, y en la placa no se usa.
-sed -i 's/lavapipe venus/lavapipe/; s/amd swrast virtio/amd swrast/' debian/rules
-sed -i '/^ venus-protocol-dev/d' debian/control debian/control.in
-if grep -E 'lavapipe venus|swrast virtio' debian/rules || grep venus-protocol debian/control; then
-	echo "ERROR: el empaquetado cambió y no se pudo sacar Venus" >&2
-	exit 1
-fi
+# Todo lo que necesitan tiene que resolverse en un Ubuntu 26.04 con sus bibliotecas.
+faltan=$(find "${salida}" -type f -name '*.so*' -exec env LD_LIBRARY_PATH="${salida}" ldd {} + | grep 'not found' || true)
+[[ -z ${faltan} ]] || { echo "ERROR: dependencias sin resolver:" >&2; echo "${faltan}" >&2; exit 1; }
 
-# Mesa pide wayland-protocols 1.49 y Ubuntu 26.04 trae 1.47. Son definiciones que se usan
-# sólo al compilar: se baja la versión que fija Mesa, con su suma, y no se empaqueta.
-apt-get install --yes --no-install-recommends meson
-meson subprojects download wayland-protocols
-cat >>debian/not-installed <<'FIN'
-usr/include/wayland-protocols/*
-usr/share/pkgconfig/wayland-protocols.pc
-usr/share/wayland-protocols/*
-FIN
-
-dch --force-bad-version --distribution resolute --force-distribution --newversion "${VERSION}" \
-	"Mesa ${MESA} para la Mali-G720 de la Orange Pi 6 Plus."
-mk-build-deps --install --remove --tool 'apt-get --yes --no-install-recommends' debian/control
-DEB_BUILD_OPTIONS="nocheck noautodbgsym parallel=$(nproc)" dpkg-buildpackage -b -uc -us
-
-install -d "${salida}"
-cp ../*.deb "${salida}/"
 cd "${salida}"
-sha256sum -- *.deb >SHA256SUMS
+echo "Mesa ${BASE} con $(find "${repositorio}/mesa/parches" -name '*.patch' | wc -l) parches" >VERSION
+find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS

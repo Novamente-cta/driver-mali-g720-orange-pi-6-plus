@@ -1,0 +1,1666 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novamente <137836310+danielyoungx@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:56:02 +0000
+Subject: [PATCH 17/19] panvk: distancias de recorte y hasta 16 vistas
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Mali no tiene planos de recorte propios ni más de una vista por dibujo. El
+sombreador de fragmentos descarta lo que el rasterizador tendría que haber
+recortado: el último sombreador antes de rasterizar le deja las distancias,
+las marcas de descarte y el índice de la vista en varyings comunes. Los
+dibujos que no usan nada de esto conservan su sombreador de siempre.
+
+Compilado y grabado contra el simulador; todavía no corrió en una GPU.
+
+---
+ src/panfrost/compiler/bifrost/bifrost_nir.c   |   3 +-
+ src/panfrost/compiler/pan_compiler.h          |   3 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 176 +++++++-
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    |  10 +-
+ src/panfrost/vulkan/meson.build               |   1 +
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  44 +-
+ src/panfrost/vulkan/panvk_meta.h              |   1 +
+ src/panfrost/vulkan/panvk_shader.h            |  93 ++++
+ src/panfrost/vulkan/panvk_vX_blend.c          |   2 +-
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       | 186 +++++---
+ .../vulkan/panvk_vX_nir_lower_raster.c        | 400 ++++++++++++++++++
+ .../vulkan/panvk_vX_physical_device.c         |  16 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 161 +++++--
+ 13 files changed, 969 insertions(+), 127 deletions(-)
+ create mode 100644 src/panfrost/vulkan/panvk_vX_nir_lower_raster.c
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index db47d63a..209b2057 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -795,7 +795,8 @@ bifrost_postprocess_nir(nir_shader *nir,
+       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest, gpu_arch,
+                inputs->model, inputs->fragcolor_nr_cbufs);
+    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+-      NIR_PASS(_, nir, nir_lower_viewport_transform);
++      if (!inputs->skip_viewport_transform)
++         NIR_PASS(_, nir, nir_lower_viewport_transform);
+       NIR_PASS(_, nir, nir_lower_point_size, 1.0, 0.0);
+ 
+       /* Copy varying format & Layout */
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 58a02bbc..3a58d54a 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -36,6 +36,9 @@ struct pan_compile_inputs {
+    unsigned arch;
+    const struct pan_model *model;
+    bool is_blend, is_blit;
++
++   /* The position is already in screen space */
++   bool skip_viewport_transform;
+    bool no_idvs;
+    uint32_t view_mask;
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index a9169fdc..c2e24097 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -597,7 +597,7 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
+ {
+    const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+ 
+    const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
+    const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
+@@ -1051,6 +1051,69 @@ struct panvk_passthrough_gs_key {
+    struct poly_passthrough_gs_key inner;
+ };
+ 
++/* The fragment shader takes over part of the clipping, see
++ * panvk_vX_nir_lower_raster.c.
++ */
++static void
++update_raster_info(struct panvk_cmd_buffer *cmdbuf,
++                   struct panvk_raster_info raster)
++{
++   const struct panvk_raster_info old = cmdbuf->state.gfx.raster;
++
++   if (panvk_raster_info_needs_discard(old) !=
++       panvk_raster_info_needs_discard(raster))
++      gfx_state_set_dirty(cmdbuf, FS);
++
++   if (old.viewport_index != raster.viewport_index) {
++      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_VIEWPORTS);
++      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_SCISSORS);
++   }
++
++   cmdbuf->state.gfx.raster = raster;
++}
++
++/* Clipping needs a fragment shader, even if the application has none */
++static VkResult
++prepare_empty_fs(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   const enum panvk_meta_object_key_type key = PANVK_META_OBJECT_KEY_EMPTY_FS;
++
++   if (cmdbuf->state.gfx.fs.shader ||
++       !panvk_raster_info_needs_discard(cmdbuf->state.gfx.raster))
++      return VK_SUCCESS;
++
++   VkShaderEXT handle = (VkShaderEXT)vk_meta_lookup_object(
++      &dev->meta, VK_OBJECT_TYPE_SHADER_EXT, &key, sizeof(key));
++
++   if (handle == VK_NULL_HANDLE) {
++      nir_builder b = nir_builder_init_simple_shader(
++         MESA_SHADER_FRAGMENT,
++         pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_FRAGMENT,
++                                             false),
++         "panvk_empty_fs");
++
++      struct panvk_shader *shader;
++      VkResult result = panvk_per_arch(create_shader)(dev, b.shader, &shader);
++      if (result != VK_SUCCESS)
++         return result;
++
++      handle = (VkShaderEXT)vk_meta_cache_object(
++         &dev->vk, &dev->meta, &key, sizeof(key), VK_OBJECT_TYPE_SHADER_EXT,
++         (uint64_t)vk_shader_to_handle(&shader->vk));
++   }
++
++   /* Binding a pipeline without a fragment shader replaces this one */
++   cmdbuf->state.gfx.fs.shader =
++      container_of(vk_shader_from_handle(handle), struct panvk_shader, vk);
++   gfx_state_set_dirty(cmdbuf, FS);
++   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+                    const struct panvk_draw_info *draw,
+@@ -1078,6 +1141,8 @@ get_passthrough_gs(struct panvk_cmd_buffer *cmdbuf,
+       .inner = {
+          .prim = u_decomposed_prim(prim),
+          .outputs = vs_variant->info.outputs_written,
++         .clip_distance_array_size = vs_variant->raster.clip_distances,
++         .cull_distance_array_size = vs_variant->raster.cull_distances,
+       },
+    };
+ 
+@@ -1342,9 +1407,7 @@ update_tls(struct panvk_cmd_buffer *cmdbuf)
+    panvk_shader_foreach_variant_const(cmdbuf->state.gfx.gs.shader, gs)
+       state->info.tls.size = MAX2(state->info.tls.size, gs->info.tls_size);
+ 
+-   const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+-   if (fs)
++   panvk_shader_foreach_variant_const(cmdbuf->state.gfx.fs.shader, fs)
+       state->info.tls.size = MAX2(state->info.tls.size, fs->info.tls_size);
+ 
+    return VK_SUCCESS;
+@@ -1418,7 +1481,7 @@ prepare_blend(struct panvk_cmd_buffer *cmdbuf)
+    uint64_t bds_gpu;
+    uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    VkResult result = build_blend(cmdbuf, fs, &bds_gpu);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -1431,6 +1494,69 @@ prepare_blend(struct panvk_cmd_buffer *cmdbuf)
+    return VK_SUCCESS;
+ }
+ 
++/* If shaders choose the viewport, only reject what's outside of all of them */
++static void
++prepare_indexed_vp(struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
++   struct cs_builder *b =
++      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++
++   if (!dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE))
++      return;
++
++   int32_t min_x = UINT16_MAX, min_y = UINT16_MAX, max_x = 0, max_y = 0;
++   float z_min, z_max;
++
++   for (unsigned i = 0; i < vp->viewport_count; i++) {
++      int32_t box[4];
++      panvk_viewport_box(vp, i, box);
++
++      min_x = MIN2(min_x, box[0]);
++      min_y = MIN2(min_y, box[1]);
++      max_x = MAX2(max_x, box[2] - 1);
++      max_y = MAX2(max_y, box[3] - 1);
++   }
++   min_x = CLAMP(min_x, 0, UINT16_MAX);
++   min_y = CLAMP(min_y, 0, UINT16_MAX);
++   max_x = CLAMP(max_x, min_x, UINT16_MAX);
++   max_y = CLAMP(max_y, min_y, UINT16_MAX);
++
++   panvk_depth_range(&cmdbuf->state.gfx, vp, &z_min, &z_max);
++
++   struct mali_scissor_packed scissor;
++   pan_pack(&scissor, SCISSOR, cfg) {
++      cfg.scissor_minimum_x = min_x;
++      cfg.scissor_minimum_y = min_y;
++      cfg.scissor_maximum_x = max_x;
++      cfg.scissor_maximum_y = max_y;
++   }
++   cs_move64_to(b, cs_sr_reg64(b, IDVS, SCISSOR_BOX),
++                scissor.opaque[0] | ((uint64_t)scissor.opaque[1] << 32));
++
++#if PAN_ARCH >= 12
++   struct mali_viewport_packed viewport;
++   pan_pack(&viewport, VIEWPORT, cfg) {
++      cfg.min_x = min_x;
++      cfg.min_y = min_y;
++      cfg.max_x = max_x;
++      cfg.max_y = max_y;
++      cfg.min_depth = z_min;
++      cfg.max_depth = z_max;
++   }
++   cs_move64_to(b, cs_sr_reg64(b, IDVS, VIEWPORT_HIGH),
++                viewport.opaque[0] | ((uint64_t)viewport.opaque[1] << 32));
++   cs_move64_to(b, cs_sr_reg64(b, IDVS, VIEWPORT_LOW),
++                viewport.opaque[2] | ((uint64_t)viewport.opaque[3] << 32));
++#else
++   cs_move32_to(b, cs_sr_reg32(b, IDVS, LOW_DEPTH_CLAMP), fui(z_min));
++   cs_move32_to(b, cs_sr_reg32(b, IDVS, HIGH_DEPTH_CLAMP), fui(z_max));
++#endif
++}
++
+ #if PAN_ARCH >= 12
+ static void
+ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+@@ -1441,6 +1567,11 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+       &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
+    const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
+ 
++   if (cmdbuf->state.gfx.raster.viewport_index) {
++      prepare_indexed_vp(cmdbuf);
++      return;
++   }
++
+    /* XXX: Switch scissor_array_enable to true and use array based variant
+     * for future proofness */
+ 
+@@ -1523,6 +1654,11 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+       &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
+    const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
+ 
++   if (cmdbuf->state.gfx.raster.viewport_index) {
++      prepare_indexed_vp(cmdbuf);
++      return;
++   }
++
+    if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS)) {
+       struct mali_scissor_packed scissor_box;
+@@ -2836,7 +2972,7 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
+    bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+    bool test_z = has_depth_att(cmdbuf) && ds->depth.test_enable;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+ 
+    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+    if (!zsd.gpu)
+@@ -3007,7 +3143,7 @@ struct panvk_dcd_flags {
+ };
+ 
+ static void
+-build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
++build_dcd_flags(struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim,
+                 const struct panvk_shader_variant *fs,
+                 struct panvk_dcd_flags *out)
+ {
+@@ -3032,9 +3168,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    bool msaa = dyns->ms.rasterization_samples > 1;
+-   /* What gets rasterized, which isn't the topology of the draw if there are
+-    * tessellation or geometry shaders */
+-   enum mesa_prim reduced_prim = u_reduced_prim(cmdbuf->state.gfx.idvs.prim);
++   enum mesa_prim reduced_prim = u_reduced_prim(prim);
+    if (reduced_prim == MESA_PRIM_LINES &&
+        rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) {
+       /* we need to disable MSAA when rendering bresenham lines.
+@@ -3289,7 +3423,9 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+       return;
+ 
+    struct panvk_dcd_flags dcd_flags;
+-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
++   /* What gets rasterized, which isn't the topology of the draw if there are
++    * tessellation or geometry shaders */
++   build_dcd_flags(cmdbuf, cmdbuf->state.gfx.idvs.prim, fs, &dcd_flags);
+    *earlyzs = dcd_flags.earlyzs;
+ 
+    if (dcd0_dirty) {
+@@ -3327,7 +3463,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+ {
+    const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_rasterization_state *rs = &dyns->rs;
+@@ -3409,7 +3545,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+ {
+    const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    ASSERTED bool idvs = hw_vs->info.vs.idvs;
+    VkResult result;
+ 
+@@ -4510,13 +4646,20 @@ cmd_draw_single(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+        (gs && !gs->gs.info.multistream && !cmdbuf->state.gfx.xfb.active))
+       return;
+ 
++   update_raster_info(cmdbuf, get_hw_vs(cmdbuf)->raster);
++   if (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable) {
++      result = prepare_empty_fs(cmdbuf);
++      if (result != VK_SUCCESS)
++         return;
++   }
++
+    /* Needs to be done before get_fs() is called because it depends on
+     * fs.required being initialized. */
+    cmdbuf->state.gfx.fs.required =
+       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+ 
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+ 
+    if (cmdbuf->state.gfx.vi.base_instance != draw.instance.base) {
+       cmdbuf->state.gfx.vi.base_instance = draw.instance.base;
+@@ -6065,12 +6208,13 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
+    struct panvk_draw_info draw = {0};
+    struct panvk_cmd_buffer *cmdbuf =
+       container_of(cmd, struct panvk_cmd_buffer, vk);
++   update_raster_info(cmdbuf, (struct panvk_raster_info){0});
+    cmdbuf->state.gfx.fs.required =
+       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+    struct vk_rasterization_state rs = cmdbuf->vk.dynamic_graphics_state.rs;
+    const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    const bool depth_write_enable =
+       cmdbuf->vk.dynamic_graphics_state.ds.depth.write_enable;
+    const bool fixed_func_depth_write =
+@@ -6108,7 +6252,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
+ 
+    prepare_fs(cmdbuf, fs);
+ 
+-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
++   build_dcd_flags(cmdbuf, MESA_PRIM_TRIANGLES, fs, &dcd_flags);
+ 
+    if (fixed_func_depth_write) {
+       rs.depth_clamp_enable = true;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 0d2dcc91..34c7b46a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -239,7 +239,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_depth_stencil_state *ds = &dyns->ds;
+    const struct vk_input_assembly_state *ia = &dyns->ia;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
+    uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+    bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+@@ -875,7 +875,7 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *vs =
+       panvk_hw_vs_variant(cmdbuf->state.gfx.vs.shader);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_input_assembly_state *ia = &dyns->ia;
+@@ -1168,7 +1168,7 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
+    const struct panvk_shader_variant *vs =
+       panvk_hw_vs_variant(cmd->state.gfx.vs.shader);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmd));
++      get_fs_variant(cmd);
+ 
+    VkResult result =
+       panvk_per_arch(link_shaders)(&cmd->desc_pool, vs, fs, &gfx->link);
+@@ -1193,7 +1193,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+       &cmdbuf->vk.dynamic_graphics_state.rs;
+    VkResult result;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+ 
+    /* There are only 16 bits in the descriptor for the job ID. Each job has a
+     * pilot shader dealing with descriptor copies, and we need one
+@@ -1339,7 +1339,7 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *vs =
+       panvk_hw_vs_variant(cmdbuf->state.gfx.vs.shader);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      get_fs_variant(cmdbuf);
+    VkResult result;
+ 
+    result = panvk_draw_prepare_varyings(cmdbuf, draw);
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 568b7b5b..6e60753a 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -138,6 +138,7 @@ common_per_arch_files = [
+   'panvk_vX_image_view.c',
+   'panvk_vX_nir_lower_descriptors.c',
+   'panvk_vX_nir_lower_input_attachment_loads.c',
++  'panvk_vX_nir_lower_raster.c',
+   'panvk_vX_sampler.c',
+   'panvk_vX_shader.c',
+   sha1_h,
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 8d8a4d39..c1104e44 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -184,6 +184,9 @@ struct panvk_cmd_graphics_state {
+ #endif
+    } fs;
+ 
++   /* From the hardware vertex shader of the current draw */
++   struct panvk_raster_info raster;
++
+    struct {
+       enum mesa_prim prim;
+       bool restart;
+@@ -336,6 +339,26 @@ struct panvk_device_draw_context {
+ };
+ #endif
+ 
++/* Pixels covered by both a viewport and its scissor. The end is exclusive. */
++static inline void
++panvk_viewport_box(const struct vk_viewport_state *vp, unsigned i,
++                   int32_t box[4])
++{
++   const VkViewport *viewport = &vp->viewports[i];
++   const VkRect2D *scissor = &vp->scissors[i];
++
++   /* The height may be negative */
++   const float y0 = MIN2(viewport->y, viewport->y + viewport->height);
++   const float y1 = MAX2(viewport->y, viewport->y + viewport->height);
++
++   box[0] = MAX2((int)viewport->x, scissor->offset.x);
++   box[1] = MAX2((int)y0, scissor->offset.y);
++   box[2] = MIN2((int64_t)(viewport->x + viewport->width),
++                 (int64_t)scissor->offset.x + scissor->extent.width);
++   box[3] = MIN2((int64_t)y1,
++                 (int64_t)scissor->offset.y + scissor->extent.height);
++}
++
+ static inline void
+ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+                   const struct vk_viewport_state *vp,
+@@ -347,6 +370,18 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+       return;
+    }
+ 
++   /* The range has to work for all of them, fragment shaders do the rest */
++   if (state->raster.viewport_index) {
++      *z_min = 1.0f;
++      *z_max = 0.0f;
++      for (unsigned i = 0; i < vp->viewport_count; i++) {
++         const VkViewport *viewport = &vp->viewports[i];
++         *z_min = MIN3(*z_min, viewport->minDepth, viewport->maxDepth);
++         *z_max = MAX3(*z_max, viewport->minDepth, viewport->maxDepth);
++      }
++      return;
++   }
++
+    float a = vp->depth_clip_negative_one_to_one ?
+       state->sysvals.viewport.offset.z - state->sysvals.viewport.scale.z :
+       state->sysvals.viewport.offset.z;
+@@ -434,7 +469,7 @@ fs_required(const struct panvk_cmd_graphics_state *state,
+             const struct vk_dynamic_graphics_state *dyn_state)
+ {
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(state->fs.shader);
++      panvk_fs_variant(state->fs.shader, state->raster);
+    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
+    const struct vk_color_blend_state *cb = &dyn_state->cb;
+    const struct vk_rasterization_state *rs = &dyn_state->rs;
+@@ -446,6 +481,10 @@ fs_required(const struct panvk_cmd_graphics_state *state,
+    if (fs_info->fs.sidefx)
+       return true;
+ 
++   /* If it does part of the job of the rasterizer */
++   if (panvk_raster_info_needs_discard(state->raster))
++      return true;
++
+    /* If colour is written we need to execute */
+    for (unsigned i = 0; i < cb->attachment_count; ++i) {
+       if ((cb->color_write_enables & BITFIELD_BIT(i)) &&
+@@ -487,6 +526,9 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
+        ? (__cmdbuf)->state.gfx.fs.shader                                       \
+        : NULL)
+ 
++#define get_fs_variant(__cmdbuf)                                               \
++   panvk_fs_variant(get_fs(__cmdbuf), (__cmdbuf)->state.gfx.raster)
++
+ /* Anything that might change the value returned by get_fs() makes users of the
+  * fragment shader dirty, because not using the fragment shader (when
+  * fs_required() returns false) impacts various other things, like VS -> FS
+diff --git a/src/panfrost/vulkan/panvk_meta.h b/src/panfrost/vulkan/panvk_meta.h
+index fcd002d9..329e0e04 100644
+--- a/src/panfrost/vulkan/panvk_meta.h
++++ b/src/panfrost/vulkan/panvk_meta.h
+@@ -23,6 +23,7 @@ enum panvk_meta_object_key_type {
+    PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER,
+    PANVK_META_OBJECT_KEY_FB_RESOLVE_SHADER,
+    PANVK_META_OBJECT_KEY_PASSTHROUGH_GS,
++   PANVK_META_OBJECT_KEY_EMPTY_FS,
+ };
+ 
+ static inline VkFormat
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 88280254..71737c61 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -136,6 +136,39 @@ static_assert((sizeof(struct panvk_common_sysvals_inner) %
+ 
+ #define SYSVALS_COMMON_END (SYSVALS_COMMON_START + SYSVALS_COMMON_COUNT)
+ 
++#define PANVK_MAX_VIEWPORTS 16
++
++/* The fragment shader reads the viewport index from a regular varying, in a slot
++ * that Vulkan has no use for.
++ */
++#define PANVK_VARYING_SLOT_VIEWPORT_INDEX VARYING_SLOT_FOGC
++
++/* Only used by shaders that select a viewport */
++struct panvk_viewport_entry {
++   float scale[3];
++   float _pad0;
++   float offset[3];
++   float _pad1;
++   /* Pixels inside of both the viewport and its scissor. The end is exclusive. */
++   int32_t box[4];
++   float depth_range[2];
++   float _pad2[2];
++};
++static_assert(sizeof(struct panvk_viewport_entry) % 16 == 0, "vec4 aligned");
++
++/* What the fragment shader has to do on behalf of the rasterizer */
++struct panvk_raster_info {
++   uint8_t clip_distances;
++   uint8_t cull_distances;
++   bool viewport_index;
++};
++
++static inline bool
++panvk_raster_info_needs_discard(struct panvk_raster_info info)
++{
++   return info.clip_distances || info.cull_distances || info.viewport_index;
++}
++
+ struct panvk_graphics_sysvals {
+    /* Blend constants MUST come first because their position cannot depend on
+     * the FAU packing of the fragment shader.
+@@ -153,6 +186,9 @@ struct panvk_graphics_sysvals {
+       } scale, offset;
+    } viewport;
+ 
++   /* Array of panvk_viewport_entry if the viewport comes from a shader, else 0 */
++   aligned_u64 viewport_table;
++
+    struct {
+       /* Address of input assembly buffer if geom/tess is used, else 0 */
+       uint64_t vertex_params;
+@@ -194,6 +230,8 @@ struct panvk_graphics_sysvals {
+ 
+    struct {
+       aligned_u64 blend_descs[MAX_RTS];
++      uint32_t clip_distances;
++      uint32_t _pad;
+    } fs;
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+@@ -420,6 +458,9 @@ struct panvk_shader_desc_info {
+ struct panvk_shader_variant {
+    struct pan_shader_info info;
+ 
++   /* For shaders that may come right before rasterization */
++   struct panvk_raster_info raster;
++
+    union {
+       struct {
+          struct pan_compute_dim local_size;
+@@ -481,6 +522,20 @@ enum panvk_vs_variant {
+    PANVK_VS_VARIANTS,
+ };
+ 
++enum panvk_fs_variant {
++   PANVK_FS_VARIANT_BASE,
++
++#if PAN_ARCH >= 10
++   /* Discards what the rasterizer should have clipped, see
++    * panvk_vX_nir_lower_raster.c. Linked shaders only have the variant they
++    * need.
++    */
++   PANVK_FS_VARIANT_DISCARD,
++#endif
++
++   PANVK_FS_VARIANTS,
++};
++
+ enum panvk_gs_variant {
+    /* IDVS shader used for rasterization */
+    PANVK_GS_VARIANT_RAST,
+@@ -572,6 +627,9 @@ panvk_shader_num_variants(mesa_shader_stage stage)
+    if (stage == MESA_SHADER_GEOMETRY)
+       return PANVK_GS_VARIANTS;
+ 
++   if (stage == MESA_SHADER_FRAGMENT)
++      return PANVK_FS_VARIANTS;
++
+    return 1;
+ }
+ 
+@@ -580,6 +638,13 @@ static const char *panvk_vs_shader_variant_name[] = {
+    [PANVK_VS_VARIANT_SW] = "Software",
+ };
+ 
++static const char *panvk_fs_shader_variant_name[] = {
++   [PANVK_FS_VARIANT_BASE] = NULL,
++#if PAN_ARCH >= 10
++   [PANVK_FS_VARIANT_DISCARD] = "Discard",
++#endif
++};
++
+ static const char *panvk_gs_variant_name[] = {
+    [PANVK_GS_VARIANT_RAST] = "Rasterization",
+    [PANVK_GS_VARIANT_MAIN] = "Main",
+@@ -605,6 +670,11 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
+       return panvk_gs_variant_name[i];
+    }
+ 
++   if (shader->vk.stage == MESA_SHADER_FRAGMENT) {
++      assert(i < ARRAY_SIZE(panvk_fs_shader_variant_name));
++      return panvk_fs_shader_variant_name[i];
++   }
++
+    assert(panvk_shader_num_variants(shader->vk.stage) == 1);
+ 
+    return NULL;
+@@ -620,6 +690,23 @@ panvk_shader_only_variant(const struct panvk_shader *shader)
+    return &shader->variants[0];
+ }
+ 
++static inline const struct panvk_shader_variant *
++panvk_fs_variant(const struct panvk_shader *shader,
++                 struct panvk_raster_info raster)
++{
++   if (!shader)
++      return NULL;
++
++   assert(shader->vk.stage == MESA_SHADER_FRAGMENT);
++
++#if PAN_ARCH >= 10
++   if (panvk_raster_info_needs_discard(raster))
++      return &shader->variants[PANVK_FS_VARIANT_DISCARD];
++#endif
++
++   return &shader->variants[PANVK_FS_VARIANT_BASE];
++}
++
+ static const struct panvk_shader_variant *
+ panvk_hw_vs_variant(const struct panvk_shader *shader)
+ {
+@@ -716,6 +803,12 @@ bool panvk_per_arch(nir_lower_input_attachment_loads)(
+    const struct vk_graphics_pipeline_state *state,
+    uint32_t *input_attachment_read_out);
+ 
++void panvk_per_arch(nir_lower_raster_outputs)(nir_shader *nir,
++                                              struct panvk_raster_info *info);
++
++void panvk_per_arch(nir_lower_raster_inputs)(
++   nir_shader *nir, bool discard, const struct panvk_raster_info *info);
++
+ void panvk_per_arch(nir_lower_descriptors)(
+    nir_shader *nir, struct panvk_device *dev,
+    const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 80de080d..6e8e8ac6 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -276,7 +276,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_color_blend_state *cb = &dyns->cb;
+    const struct vk_color_attachment_location_state *cal = &dyns->cal;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
++      panvk_fs_variant(cmdbuf->state.gfx.fs.shader, cmdbuf->state.gfx.raster);
+    const struct pan_shader_info *fs_info = &fs->info;
+    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
+    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 012e9985..bccf911c 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -857,6 +857,114 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+  */
+ #define MIN_DEPTH_CLIP_RANGE 37.7E-06f
+ 
++static void
++fill_viewport_entry(const struct vk_viewport_state *vp,
++                    const struct vk_rasterization_state *rs, unsigned i,
++                    struct panvk_viewport_entry *entry)
++{
++   const VkViewport *viewport = &vp->viewports[i];
++   const bool clip = vk_rasterization_state_depth_clip_enable(rs);
++
++   /* Doing the viewport transform in the vertex shader and then depth
++    * clipping with the viewport depth range gets a similar result to
++    * clipping in clip-space, but loses precision when the viewport depth
++    * range is very small. When minDepth == maxDepth, this completely
++    * flattens the clip-space depth and results in never clipping.
++    *
++    * To work around this, set a lower limit on depth range when clipping is
++    * enabled. This results in slightly incorrect fragment depth values, and
++    * doesn't help with the precision loss, but at least clipping isn't
++    * completely broken.
++    */
++   float z_min = viewport->minDepth;
++   float z_max = viewport->maxDepth;
++   if (clip && fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
++      float z_sign = z_min <= z_max ? 1.0f : -1.0f;
++
++      float z_center = 0.5f * (z_max + z_min);
++      /* Bump offset off-center if necessary, to not go out of range */
++      z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
++                       1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
++
++      z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++      z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++   }
++
++   *entry = (struct panvk_viewport_entry){
++      /* Defined as (px/2, py/2, pz) at the start of section 24.5 ("Controlling
++       * the Viewport") of the Vulkan spec. At the end of the section, the spec
++       * defines:
++       *
++       * px = width
++       * py = height
++       * pz = maxDepth - minDepth         if negativeOneToOne is false
++       * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
++       */
++      .scale = {
++         0.5f * viewport->width,
++         0.5f * viewport->height,
++         vp->depth_clip_negative_one_to_one ? 0.5f * (z_max - z_min)
++                                            : z_max - z_min,
++      },
++
++      /* Defined as (ox, oy, oz) at the start of section 24.5 ("Controlling the
++       * Viewport") of the Vulkan spec. At the end of the section, the spec
++       * defines:
++       *
++       * ox = x + width/2
++       * oy = y + height/2
++       * oz = minDepth                    if negativeOneToOne is false
++       * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
++       */
++      .offset = {
++         0.5f * viewport->width + viewport->x,
++         0.5f * viewport->height + viewport->y,
++         vp->depth_clip_negative_one_to_one ? 0.5f * (z_min + z_max) : z_min,
++      },
++
++      /* The hardware clamps to the union of all ranges, there's nothing to do
++       * if we aren't clipping.
++       */
++      .depth_range = {
++         clip ? MIN2(z_min, z_max) : -INFINITY,
++         clip ? MAX2(z_min, z_max) : INFINITY,
++      },
++   };
++
++   panvk_viewport_box(vp, i, entry->box);
++}
++
++#if PAN_ARCH >= 10
++static uint64_t
++get_viewport_table(struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct vk_dynamic_graphics_state *dyns =
++      &cmdbuf->vk.dynamic_graphics_state;
++   const uint64_t current = cmdbuf->state.gfx.sysvals.viewport_table;
++
++   if (!cmdbuf->state.gfx.raster.viewport_index)
++      return 0;
++
++   if (current && !dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) &&
++       !dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) &&
++       !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) &&
++       !dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE))
++      return current;
++
++   /* Anything goes for an index past the last viewport, except for reading out
++    * of bounds: these entries don't let any pixel through.
++    */
++   struct panvk_viewport_entry entries[PANVK_MAX_VIEWPORTS] = {0};
++   for (unsigned i = 0; i < dyns->vp.viewport_count; i++)
++      fill_viewport_entry(&dyns->vp, &dyns->rs, i, &entries[i]);
++
++   return panvk_cmd_upload_dev_mem(cmdbuf, desc, entries, sizeof(entries), 16)
++      .gpu;
++}
++#endif
++
+ void
+ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct panvk_draw_info *info,
+@@ -898,70 +1006,24 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+          &cmdbuf->vk.dynamic_graphics_state.rs;
+       const struct vk_viewport_state *vp =
+          &cmdbuf->vk.dynamic_graphics_state.vp;
+-      const VkViewport *viewport = &vp->viewports[0];
+-
+-      /* Doing the viewport transform in the vertex shader and then depth
+-       * clipping with the viewport depth range gets a similar result to
+-       * clipping in clip-space, but loses precision when the viewport depth
+-       * range is very small. When minDepth == maxDepth, this completely
+-       * flattens the clip-space depth and results in never clipping.
+-       *
+-       * To work around this, set a lower limit on depth range when clipping is
+-       * enabled. This results in slightly incorrect fragment depth values, and
+-       * doesn't help with the precision loss, but at least clipping isn't
+-       * completely broken.
+-       */
+-      float z_min = viewport->minDepth;
+-      float z_max = viewport->maxDepth;
+-      if (vk_rasterization_state_depth_clip_enable(rs) &&
+-          fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
+-         float z_sign = z_min <= z_max ? 1.0f : -1.0f;
+-
+-         float z_center = 0.5f * (z_max + z_min);
+-         /* Bump offset off-center if necessary, to not go out of range */
+-         z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
+-                          1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
+-
+-         z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-         z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-      }
+-
+-      /* Upload the viewport scale. Defined as (px/2, py/2, pz) at the start of
+-       * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+-       * end of the section, the spec defines:
+-       *
+-       * px = width
+-       * py = height
+-       * pz = maxDepth - minDepth         if negativeOneToOne is false
+-       * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
+-       */
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.x,
+-                     0.5f * viewport->width);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.y,
+-                     0.5f * viewport->height);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_max - z_min) : z_max - z_min);
+-
+-      /* Upload the viewport offset. Defined as (ox, oy, oz) at the start of
+-       * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+-       * end of the section, the spec defines:
+-       *
+-       * ox = x + width/2
+-       * oy = y + height/2
+-       * oz = minDepth                    if negativeOneToOne is false
+-       * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
+-       */
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x,
+-                     (0.5f * viewport->width) + viewport->x);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
+-                     (0.5f * viewport->height) + viewport->y);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_min + z_max) : z_min);
+-
++      struct panvk_viewport_entry entry;
++
++      fill_viewport_entry(vp, rs, 0, &entry);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.x, entry.scale[0]);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.y, entry.scale[1]);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.z, entry.scale[2]);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x, entry.offset[0]);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y, entry.offset[1]);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z, entry.offset[2]);
+    }
+ 
++#if PAN_ARCH >= 10
++   set_gfx_sysval(cmdbuf, dirty_sysvals, viewport_table,
++                  get_viewport_table(cmdbuf));
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_distances,
++                  cmdbuf->state.gfx.raster.clip_distances);
++#endif
++
+    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_raster.c b/src/panfrost/vulkan/panvk_vX_nir_lower_raster.c
+new file mode 100644
+index 00000000..9c23237b
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_raster.c
+@@ -0,0 +1,400 @@
++/*
++ * Copyright © 2026 Novamente
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Clip and cull distances and multiple viewports.
++ *
++ * Mali has no user clip planes, and a single viewport and scissor box per draw.
++ * We test every fragment instead. The last shader before rasterization leaves
++ * what's needed in regular varyings:
++ *
++ *  - CLIP_DIST0/1: the clip distances, followed by the cull distances, just like
++ *    the API lays them out. A fragment is outside of a half-space if the
++ *    interpolated distance is negative.
++ *
++ *  - CULL_DIST0/1: whether each cull distance is negative, as 1.0 or 0.0. A
++ *    primitive is culled if that's true for all of its vertices, which is the
++ *    only way for the interpolated value to be 1.0.
++ *
++ *  - PANVK_VARYING_SLOT_VIEWPORT_INDEX: the viewport index.
++ *
++ * Components that a shader doesn't write are zero, and so are the varyings that
++ * the previous shader doesn't have at all. Neither discards anything, so fragment
++ * shaders compiled on their own can test everything.
++ */
++
++#include "nir_builder.h"
++#include "pan_nir.h"
++
++#include "panvk_device.h"
++#include "panvk_shader.h"
++
++#define MAX_DISTANCES 8
++
++/* The weights of a primitive don't add up to exactly one. No partially culled
++ * primitive has a fragment this close to being fully culled, short of one that
++ * is right on top of a vertex.
++ */
++#define CULLED_THRESHOLD (1.0f - 1.0f / 65536.0f)
++
++struct lower_outputs_ctx {
++   unsigned distance_count;
++   nir_variable *distances[MAX_DISTANCES];
++   nir_variable *position;
++   nir_variable *viewport_index;
++};
++
++static bool
++capture_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct lower_outputs_ctx *ctx = data;
++
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   const unsigned write_mask = nir_intrinsic_write_mask(intr);
++   nir_def *value = intr->src[0].ssa;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   switch (sem.location) {
++   case VARYING_SLOT_CLIP_DIST0:
++   case VARYING_SLOT_CLIP_DIST1: {
++      const unsigned first =
++         (sem.location - VARYING_SLOT_CLIP_DIST0 +
++          nir_src_as_uint(*nir_get_io_offset_src(intr))) * 4 +
++         nir_intrinsic_component(intr);
++
++      u_foreach_bit(c, write_mask) {
++         if (first + c < ctx->distance_count)
++            nir_store_var(b, ctx->distances[first + c],
++                          nir_f2f32(b, nir_channel(b, value, c)), 0x1);
++      }
++      break;
++   }
++
++   case VARYING_SLOT_VIEWPORT:
++      nir_store_var(b, ctx->viewport_index, nir_u2u32(b, value), 0x1);
++      break;
++
++   case VARYING_SLOT_POS:
++      /* The transform depends on the viewport index, which may be written
++       * later.
++       */
++      if (!ctx->position)
++         return false;
++
++      assert(value->num_components == 4);
++      nir_store_var(b, ctx->position, value, write_mask);
++      break;
++
++   default:
++      return false;
++   }
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static void
++store_vec4(nir_builder *b, nir_def *value, gl_varying_slot location)
++{
++   nir_store_output(b, value, nir_imm_int(b, 0), .src_type = nir_type_float32,
++                    .io_semantics.location = location,
++                    .io_semantics.num_slots = 1);
++   b->shader->info.outputs_written |= BITFIELD64_BIT(location);
++}
++
++static void
++store_distances(nir_builder *b, const struct lower_outputs_ctx *ctx,
++                unsigned clip_count)
++{
++   for (unsigned slot = 0; slot * 4 < ctx->distance_count; slot++) {
++      nir_def *comps[4];
++
++      for (unsigned c = 0; c < 4; c++) {
++         const unsigned i = slot * 4 + c;
++         comps[c] = i < ctx->distance_count
++                       ? nir_load_var(b, ctx->distances[i])
++                       : nir_imm_float(b, 0.0);
++      }
++      store_vec4(b, nir_vec(b, comps, 4), VARYING_SLOT_CLIP_DIST0 + slot);
++   }
++
++   const unsigned cull_count = ctx->distance_count - clip_count;
++   for (unsigned slot = 0; slot * 4 < cull_count; slot++) {
++      nir_def *comps[4];
++
++      for (unsigned c = 0; c < 4; c++) {
++         const unsigned i = clip_count + slot * 4 + c;
++         comps[c] =
++            i < ctx->distance_count
++               ? nir_b2f32(b, nir_flt_imm(b, nir_load_var(b, ctx->distances[i]),
++                                          0.0))
++               : nir_imm_float(b, 0.0);
++      }
++      store_vec4(b, nir_vec(b, comps, 4), VARYING_SLOT_CULL_DIST0 + slot);
++   }
++}
++
++static nir_def *
++load_viewport_entry(nir_builder *b, nir_def *index, unsigned num_components,
++                    unsigned offset)
++{
++   nir_def *table = load_sysval(b, graphics, 64, viewport_table);
++   nir_def *entry = nir_iadd(
++      b, table,
++      nir_u2u64(b, nir_imul_imm(b, index, sizeof(struct panvk_viewport_entry))));
++
++   return nir_load_global(b, num_components, 32, nir_iadd_imm(b, entry, offset),
++                          .align_mul = 16, .align_offset = offset % 16,
++                          .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
++}
++
++static bool
++lower_viewport_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   nir_def *index = data;
++   unsigned offset;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_viewport_scale:
++      offset = offsetof(struct panvk_viewport_entry, scale);
++      break;
++   case nir_intrinsic_load_viewport_offset:
++      offset = offsetof(struct panvk_viewport_entry, offset);
++      break;
++   default:
++      return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, load_viewport_entry(b, index, 3, offset));
++   return true;
++}
++
++/* Runs on the shader that feeds rasterization, once its I/O is lowered. Bases of
++ * the outputs have to be recomputed afterwards.
++ */
++void
++panvk_per_arch(nir_lower_raster_outputs)(nir_shader *nir,
++                                         struct panvk_raster_info *info)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   struct lower_outputs_ctx ctx = {
++      .distance_count =
++         MIN2(nir->info.clip_distance_array_size +
++                 nir->info.cull_distance_array_size, MAX_DISTANCES),
++   };
++
++   assert(nir->info.stage == MESA_SHADER_VERTEX);
++   nir_shader_gather_info(nir, impl);
++
++   if (!(nir->info.outputs_written &
++         (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)))
++      ctx.distance_count = 0;
++
++   *info = (struct panvk_raster_info){
++      .clip_distances =
++         MIN2(nir->info.clip_distance_array_size, ctx.distance_count),
++      .viewport_index = nir->info.outputs_written & VARYING_BIT_VIEWPORT,
++   };
++   info->cull_distances = ctx.distance_count - info->clip_distances;
++
++   if (!panvk_raster_info_needs_discard(*info))
++      return;
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++
++   for (unsigned i = 0; i < ctx.distance_count; i++) {
++      ctx.distances[i] =
++         nir_local_variable_create(impl, glsl_float_type(), "distance");
++      nir_store_var(&b, ctx.distances[i], nir_imm_float(&b, 0.0), 0x1);
++   }
++
++   if (info->viewport_index) {
++      ctx.viewport_index =
++         nir_local_variable_create(impl, glsl_uint_type(), "viewport_index");
++      nir_store_var(&b, ctx.viewport_index, nir_imm_int(&b, 0), 0x1);
++
++      if (nir->info.outputs_written & VARYING_BIT_POS)
++         ctx.position =
++            nir_local_variable_create(impl, glsl_vec4_type(), "position");
++   }
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, capture_output,
++            nir_metadata_control_flow, &ctx);
++
++   b.cursor = nir_after_impl(impl);
++   store_distances(&b, &ctx, info->clip_distances);
++
++   if (info->viewport_index) {
++      nir_def *index = nir_umin_imm(&b, nir_load_var(&b, ctx.viewport_index),
++                                    PANVK_MAX_VIEWPORTS - 1);
++
++      nir_store_output(&b, index, nir_imm_int(&b, 0),
++                       .src_type = nir_type_uint32,
++                       .io_semantics.location =
++                          PANVK_VARYING_SLOT_VIEWPORT_INDEX,
++                       .io_semantics.num_slots = 1);
++      nir->info.outputs_written |=
++         BITFIELD64_BIT(PANVK_VARYING_SLOT_VIEWPORT_INDEX);
++
++      /* The hardware shares this output with the layer */
++      nir->info.outputs_written &= ~VARYING_BIT_VIEWPORT;
++
++      if (ctx.position)
++         store_vec4(&b, nir_load_var(&b, ctx.position), VARYING_SLOT_POS);
++
++      nir_progress(true, impl, nir_metadata_control_flow);
++
++      /* The compiler can't know the index anymore, so do it here */
++      NIR_PASS(_, nir, nir_lower_viewport_transform);
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_sysval,
++               nir_metadata_control_flow, index);
++   }
++
++   nir_progress(true, impl, nir_metadata_control_flow);
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++}
++
++static nir_def *
++load_interpolated_vec4(nir_builder *b, gl_varying_slot location)
++{
++   nir_def *bary = nir_load_barycentric_pixel(
++      b, 32, .interp_mode = INTERP_MODE_SMOOTH);
++
++   if (b->shader->info.fs.uses_sample_shading)
++      bary = nir_load_barycentric_sample(b, 32,
++                                         .interp_mode = INTERP_MODE_SMOOTH);
++
++   b->shader->info.inputs_read |= BITFIELD64_BIT(location);
++   return nir_load_interpolated_input(
++      b, 4, 32, bary, nir_imm_int(b, 0), .dest_type = nir_type_float32,
++      .io_semantics.location = location, .io_semantics.num_slots = 1);
++}
++
++static nir_def *
++load_viewport_index(nir_builder *b)
++{
++   b->shader->info.inputs_read |=
++      BITFIELD64_BIT(PANVK_VARYING_SLOT_VIEWPORT_INDEX);
++   return nir_load_input(
++      b, 1, 32, nir_imm_int(b, 0), .dest_type = nir_type_uint32,
++      .io_semantics.location = PANVK_VARYING_SLOT_VIEWPORT_INDEX,
++      .io_semantics.num_slots = 1);
++}
++
++static bool
++lower_viewport_index_read(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const bool *has_viewport_index = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_input ||
++       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_VIEWPORT)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, *has_viewport_index ? load_viewport_index(b)
++                                                   : nir_imm_int(b, 0));
++   return true;
++}
++
++static nir_def *
++outside_viewport(nir_builder *b)
++{
++   nir_def *table = load_sysval(b, graphics, 64, viewport_table);
++   nir_def *inside = nir_imm_false(b);
++   nir_def *outside;
++
++   nir_push_if(b, nir_ine_imm(b, table, 0));
++   {
++      nir_def *index = load_viewport_index(b);
++      nir_def *frag_coord = nir_load_frag_coord(b);
++      nir_def *pixel = nir_f2i32(b, nir_trim_vector(b, frag_coord, 2));
++      nir_def *z = nir_channel(b, frag_coord, 2);
++      nir_def *box = load_viewport_entry(
++         b, index, 4, offsetof(struct panvk_viewport_entry, box));
++      nir_def *depth = load_viewport_entry(
++         b, index, 2, offsetof(struct panvk_viewport_entry, depth_range));
++
++      outside = nir_bany(
++         b, nir_ior(b, nir_ilt(b, pixel, nir_trim_vector(b, box, 2)),
++                    nir_ige(b, pixel, nir_channels(b, box, 0xc))));
++      outside = nir_ior(
++         b, outside, nir_ior(b, nir_flt(b, z, nir_channel(b, depth, 0)),
++                             nir_flt(b, nir_channel(b, depth, 1), z)));
++   }
++   nir_pop_if(b, NULL);
++
++   return nir_if_phi(b, outside, inside);
++}
++
++/* Runs on fragment shaders once their I/O is lowered. "info" is NULL if the
++ * previous shader isn't known. Bases of the inputs have to be recomputed
++ * afterwards.
++ */
++void
++panvk_per_arch(nir_lower_raster_inputs)(nir_shader *nir, bool discard,
++                                        const struct panvk_raster_info *info)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   bool has_viewport_index = discard && (!info || info->viewport_index);
++
++   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_index_read,
++            nir_metadata_control_flow, &has_viewport_index);
++
++   if (!discard)
++      return;
++
++   const unsigned clip_count = info ? info->clip_distances : MAX_DISTANCES;
++   const unsigned cull_count = info ? info->cull_distances : MAX_DISTANCES;
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *outside = nir_imm_false(&b);
++
++   for (unsigned slot = 0; slot * 4 < clip_count; slot++) {
++      nir_def *distances =
++         load_interpolated_vec4(&b, VARYING_SLOT_CLIP_DIST0 + slot);
++
++      /* If the previous shader isn't known, some of these could be cull
++       * distances, so the number of clip distances comes from the driver.
++       */
++      for (unsigned c = 0; c < MIN2(clip_count - slot * 4, 4); c++) {
++         nir_def *clipped = nir_flt_imm(&b, nir_channel(&b, distances, c), 0.0);
++
++         if (!info) {
++            nir_def *count = load_sysval(&b, graphics, 32, fs.clip_distances);
++            clipped =
++               nir_iand(&b, clipped, nir_ugt_imm(&b, count, slot * 4 + c));
++         }
++         outside = nir_ior(&b, outside, clipped);
++      }
++   }
++
++   for (unsigned slot = 0; slot * 4 < cull_count; slot++) {
++      nir_def *culled =
++         load_interpolated_vec4(&b, VARYING_SLOT_CULL_DIST0 + slot);
++
++      outside = nir_ior(
++         &b, outside, nir_bany(&b, nir_fge_imm(&b, culled, CULLED_THRESHOLD)));
++   }
++
++   if (has_viewport_index)
++      outside = nir_ior(&b, outside, outside_viewport(&b));
++
++   nir_demote_if(&b, outside);
++   nir->info.fs.uses_discard = true;
++
++   /* Early tests would let discarded fragments update depth and stencil. Without
++    * side effects, nobody can tell whether the tests ran before the shader.
++    */
++   if (!nir->info.writes_memory)
++      nir->info.fs.early_fragment_tests = false;
++
++   nir_progress(true, impl, nir_metadata_none);
++}
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index b64044c2..1d53634f 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -331,7 +331,7 @@ panvk_per_arch(get_physical_device_features)(
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = false,
+-      .multiViewport = false,
++      .multiViewport = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = has_texture_compression_etc2(device),
+       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
+@@ -355,8 +355,8 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
+-      .shaderClipDistance = false,
+-      .shaderCullDistance = false,
++      .shaderClipDistance = PAN_ARCH >= 10,
++      .shaderCullDistance = PAN_ARCH >= 10,
+       .shaderFloat64 = false,
+       .shaderInt64 = true,
+       .shaderInt16 = true,
+@@ -438,7 +438,7 @@ panvk_per_arch(get_physical_device_features)(
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+-      .shaderOutputViewportIndex = false,
++      .shaderOutputViewportIndex = PAN_ARCH >= 10,
+       .shaderOutputLayer = PAN_ARCH >= 10,
+       .subgroupBroadcastDynamicId = true,
+ 
+@@ -1026,7 +1026,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
+       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
+       .maxSamplerAnisotropy = 16,
+-      .maxViewports = 1,
++      .maxViewports = PAN_ARCH >= 10 ? PANVK_MAX_VIEWPORTS : 1,
+       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
+       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
+       .viewportSubPixelBits = 0,
+@@ -1064,9 +1064,9 @@ panvk_per_arch(get_physical_device_properties)(
+          PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
+       .timestampPeriod =
+          PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+-      .maxClipDistances = 0,
+-      .maxCullDistances = 0,
+-      .maxCombinedClipAndCullDistances = 0,
++      .maxClipDistances = PAN_ARCH >= 10 ? 8 : 0,
++      .maxCullDistances = PAN_ARCH >= 10 ? 8 : 0,
++      .maxCombinedClipAndCullDistances = PAN_ARCH >= 10 ? 8 : 0,
+       .discreteQueuePriorities = 2,
+       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
+       .lineWidthRange = {0.0, 7.9921875},
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index b02e6bee..883342ed 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1725,6 +1725,30 @@ panvk_shader_save_xfb_info(struct panvk_shader *shader, const nir_shader *nir)
+              nir_xfb_info_size(nir->xfb_info->output_count));
+ }
+ 
++/* The final layout of what goes to the rasterizer */
++static void
++panvk_lower_raster_outputs(nir_shader *nir, struct panvk_shader_variant *variant,
++                           struct pan_compile_inputs *inputs)
++{
++#if PAN_ARCH >= 10
++   panvk_per_arch(nir_lower_raster_outputs)(nir, &variant->raster);
++   inputs->skip_viewport_transform = variant->raster.viewport_index;
++#endif
++
++   NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
++}
++
++/* The passthrough GS that may follow has to know how to split these */
++static void
++panvk_save_distance_counts(const nir_shader *nir,
++                           struct panvk_shader_variant *variant)
++{
++   variant->raster = (struct panvk_raster_info){
++      .clip_distances = nir->info.clip_distance_array_size,
++      .cull_distances = nir->info.cull_distance_array_size,
++   };
++}
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -1732,6 +1756,7 @@ panvk_compile_shader(struct panvk_device *dev,
+                      const struct pan_varying_layout *vs_varying_layout,
+                      const uint32_t *noperspective_varyings,
+                      bool fs_may_read_prim_id,
++                     const struct panvk_raster_info *vs_raster,
+                      const VkAllocationCallbacks *pAllocator,
+                      struct vk_shader **shader_out)
+ {
+@@ -1845,8 +1870,12 @@ panvk_compile_shader(struct panvk_device *dev,
+          panvk_lower_nir_io(nir);
+ 
+          /* TODO: mediump IO with SW VS and libpoly */
+-         if (v == PANVK_VS_VARIANT_HW)
++         if (v == PANVK_VS_VARIANT_HW) {
+             pan_nir_lower_mediump_io(nir);
++            panvk_lower_raster_outputs(nir, variant, &variant_inputs);
++         } else {
++            panvk_save_distance_counts(nir, variant);
++         }
+ 
+          /* This somehow folds the location for multi-slot nir_load/nir_store */
+          NIR_PASS(_, nir, nir_opt_constant_folding);
+@@ -1962,8 +1991,10 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+             NIR_PASS(_, nir, poly_nir_lower_tes, true);
+             pan_nir_lower_mediump_io(nir);
++            panvk_lower_raster_outputs(nir, variant, &variant_inputs);
+          } else {
+             nir->info.next_stage = MESA_SHADER_GEOMETRY;
++            panvk_save_distance_counts(nir, variant);
+             panvk_nir_split_small_io(nir, nir_var_shader_out);
+             NIR_PASS(_, nir, poly_nir_lower_tes, false);
+ 
+@@ -1974,7 +2005,8 @@ panvk_compile_shader(struct panvk_device *dev,
+          }
+ 
+          /* The patch ID was added after assigning locations */
+-         NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
++         if (v == PANVK_VS_VARIANT_SW)
++            NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
+ 
+          /* This folds the location of multi-slot loads and stores */
+          NIR_PASS(_, nir, nir_opt_constant_folding);
+@@ -2036,13 +2068,9 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_nir_make_compute_shader(main);
+       assert(rast->info.stage == MESA_SHADER_VERTEX);
+ 
+-      if (rast) {
++      if (rast)
+          pan_nir_lower_mediump_io(rast);
+ 
+-         /* The GS rasterization needs proper bases later on */
+-         NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
+-      }
+-
+       struct {
+          nir_shader *in;
+          struct panvk_shader_variant *out;
+@@ -2069,6 +2097,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+          struct pan_varying_layout varying_layout;
+          if (variant - shader->variants == PANVK_GS_VARIANT_RAST) {
++            panvk_lower_raster_outputs(nir, variant, &variant_inputs);
+             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH, false);
+             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
+             variant_inputs.varying_layout = &varying_layout;
+@@ -2105,7 +2134,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+    case MESA_SHADER_FRAGMENT: {
+       struct panvk_shader_variant *variant =
+-         (struct panvk_shader_variant *)panvk_shader_only_variant(shader);
++         &shader->variants[PANVK_FS_VARIANT_BASE];
+ 
+       nir_shader *nir = info->nir;
+ 
+@@ -2130,6 +2159,46 @@ panvk_compile_shader(struct panvk_device *dev,
+       /* VS (if known) decides the memory layout */
+       inputs.varying_layout = vs_varying_layout;
+ 
++      /* Without the previous shader, we can't know which one it'll take */
++      bool needs_variant[PANVK_FS_VARIANTS] = {
++         [PANVK_FS_VARIANT_BASE] = true,
++      };
++#if PAN_ARCH >= 9
++      unsigned max_inputs = nir->num_inputs;
++#endif
++
++#if PAN_ARCH >= 10
++      const struct vk_features *features = &dev->vk.enabled_features;
++      if (vs_raster) {
++         const bool discard = panvk_raster_info_needs_discard(*vs_raster);
++         needs_variant[PANVK_FS_VARIANT_BASE] = !discard;
++         needs_variant[PANVK_FS_VARIANT_DISCARD] = discard;
++      } else {
++         needs_variant[PANVK_FS_VARIANT_DISCARD] =
++            features->shaderClipDistance || features->shaderCullDistance ||
++            features->multiViewport || features->shaderOutputViewportIndex;
++      }
++
++      /* Clip and cull distances take two slots each */
++      if (needs_variant[PANVK_FS_VARIANT_DISCARD])
++         max_inputs += 5;
++#endif
++
++#if PAN_ARCH >= 9
++      /* LD_VAR_BUF[_IMM] has a fixed-size offset, when shaders overflow
++       * that they fall back to LD_VAR[_IMM] and require descriptors. They come
++       * before everything else in the driver set, so descriptors can't be
++       * lowered without knowing how many there are.
++       * TODO: We could only emit descriptors that overflow the offset,
++       *       saving a bit of space.
++       */
++      const bool needs_varying_descs =
++         !vs_varying_layout || vs_varying_layout->generic_size_B >
++                                  pan_ld_var_buf_off_size(PAN_ARCH);
++      shader->desc_info.fs_varying_attr_desc_count =
++         needs_varying_descs ? max_inputs : 0;
++#endif
++
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &shader->desc_info);
+ 
+@@ -2137,32 +2206,54 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir_io(nir);
+       pan_nir_lower_mediump_io(nir);
+ 
+-      /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+-       * to a driver-provided FAU instead of using the blend descriptors
+-       * uploaded by the hardware.  See panvk_vX_blend.c for details.
+-       */
+-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, PAN_ARCH, inputs.model,
+-               0 /* fragcolor_nr_cbufs */);
++      const unsigned last_variant =
++         needs_variant[PANVK_FS_VARIANTS - 1] ? PANVK_FS_VARIANTS - 1
++                                              : PANVK_FS_VARIANT_BASE;
++      nir_shader *base_nir = nir;
++      const struct panvk_shader_variant base_variant = *variant;
+ 
+-      variant->own_bin = true;
++      for (unsigned v = 0; v <= last_variant; v++) {
++         if (!needs_variant[v])
++            continue;
+ 
+-      result = panvk_compile_nir(dev, nir, info->internal_flags,
+-                                 &inputs, state, noperspective_varyings,
+-                                 &shader->desc_info, variant);
+-      if (result != VK_SUCCESS) {
+-         panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+-         return result;
+-      }
++         const bool clone_nir = v != last_variant;
++         nir = clone_nir ? nir_shader_clone(NULL, base_nir) : base_nir;
++         variant = &shader->variants[v];
++         variant->fs = base_variant.fs;
+ 
+-      #if PAN_ARCH >= 9
+-      /* LD_VAR_BUF[_IMM] has a fixed-size offset, when shaders overflow
+-       * that they fall back to LD_VAR[_IMM] and require descriptors.
+-       * TODO: We could only emit descriptors that overflow the offset,
+-       *       saving a bit of space.
+-       */
+-      shader->desc_info.fs_varying_attr_desc_count =
+-         variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
+-      #endif
++#if PAN_ARCH >= 10
++         panvk_per_arch(nir_lower_raster_inputs)(
++            nir, v == PANVK_FS_VARIANT_DISCARD, vs_raster);
++         NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_in);
++#endif
++
++         /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
++          * to a driver-provided FAU instead of using the blend descriptors
++          * uploaded by the hardware.  See panvk_vX_blend.c for details.
++          */
++         NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, PAN_ARCH, inputs.model,
++                  0 /* fragcolor_nr_cbufs */);
++
++         variant->own_bin = true;
++
++         result = panvk_compile_nir(dev, nir, info->internal_flags,
++                                    &inputs, state, noperspective_varyings,
++                                    &shader->desc_info, variant);
++         if (clone_nir)
++            ralloc_free(nir);
++
++         if (result != VK_SUCCESS) {
++            panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
++            return result;
++         }
++
++#if PAN_ARCH >= 9
++         assert(!variant->info.bifrost.uses_ld_var || needs_varying_descs);
++         assert(!needs_varying_descs ||
++                variant->info.varyings.formats.count <=
++                   shader->desc_info.fs_varying_attr_desc_count);
++#endif
++      }
+ 
+       break;
+    }
+@@ -2290,6 +2381,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+        * find a varying layout we can use instead of making up our own.
+        */
+       const struct pan_varying_layout *vs_varying_layout = NULL;
++      const struct panvk_raster_info *vs_raster = NULL;
+       if (infos[i].stage == MESA_SHADER_FRAGMENT && i > 0 &&
+           infos[i - 1].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT) {
+          struct panvk_shader *prev_shader =
+@@ -2302,6 +2394,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+             if (variant->info.stage == MESA_SHADER_VERTEX) {
+                vs_varying_layout = &variant->info.varyings.formats;
+                pan_varying_layout_require_layout(vs_varying_layout);
++               vs_raster = &variant->raster;
+                break;
+             }
+          }
+@@ -2309,7 +2402,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+ 
+       result = panvk_compile_shader(dev, &infos[i], state, vs_varying_layout,
+                                     noperspective_varyings_ptr,
+-                                    fs_may_read_prim_id, pAllocator,
++                                    fs_may_read_prim_id, vs_raster, pAllocator,
+                                     &shaders_out[i]);
+ 
+       if (result != VK_SUCCESS)
+@@ -2450,6 +2543,7 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+ 
+    shader->info = info;
+    blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
++   blob_copy_bytes(blob, &shader->raster, sizeof(shader->raster));
+ 
+    switch (shader->info.stage) {
+    case MESA_SHADER_COMPUTE:
+@@ -2652,6 +2746,7 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
+ {
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
+    blob_write_bytes(blob, &shader->fau, sizeof(shader->fau));
++   blob_write_bytes(blob, &shader->raster, sizeof(shader->raster));
+ 
+    switch (shader->info.stage) {
+    case MESA_SHADER_COMPUTE:
+@@ -3314,7 +3409,7 @@ VkResult panvk_per_arch(create_shader)(
+ 
+    struct vk_shader *vk_shader;
+    VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, NULL, true,
+-                                          NULL, &vk_shader);
++                                          NULL, NULL, &vk_shader);
+    if (result != VK_SUCCESS)
+       return result;
+ 

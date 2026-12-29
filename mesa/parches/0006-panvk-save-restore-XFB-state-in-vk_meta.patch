@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Olivia Lee <olivia.lee@collabora.com>
 Date: Fri, 10 Apr 2026 21:02:33 -0700
-Subject: [PATCH 06/16] panvk: save/restore XFB state in vk_meta
+Subject: [PATCH 06/19] panvk: save/restore XFB state in vk_meta
 
 Signed-off-by: Olivia Lee <olivia.lee@collabora.com>
 Reviewed-by: Lars-Ivar Hesselberg Simonsen <lars-ivar.simonsen@arm.com>
