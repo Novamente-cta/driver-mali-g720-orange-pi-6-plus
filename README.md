@@ -66,6 +66,7 @@ sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 | --- | --- |
 | `sudo mali-g720 estado` | Driver en uso, frecuencia pedida y real, caídas |
 | `sudo mali-g720 mantener` | Lo sigue usando en los arranques siguientes, mientras funcione |
+| `sudo scripts/mali-g720 actualizar <carpeta>` | Cambia la Mesa a partir del próximo arranque con el driver nuevo |
 | `sudo mali-g720 volver` | El próximo arranque es el original |
 | `sudo mali-g720 verificar` | Comprueba con SHA-256 que los archivos originales no cambiaron |
 | `sudo mali-g720 quitar` | Borra el driver nuevo por completo |
@@ -74,7 +75,8 @@ sudo mali-g720 probar              # lo usa sólo en el próximo arranque
 
 **Reiniciá, aunque sea con el botón: vuelve el driver original.** El arranque nuevo se arma de a uno por vez, y sólo un
 apagado ordenado con la GPU sana puede armar el siguiente. Un cuelgue, un corte de luz o una pantalla negra no llegan a
-hacerlo. Si el módulo nuevo no carga, ese mismo arranque sigue con el original.
+hacerlo. Si el módulo nuevo no carga, o la Mesa nueva no puede
+abrir la GPU, ese mismo arranque sigue con lo original.
 
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 

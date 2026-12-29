@@ -5,6 +5,9 @@
 readonly NOMBRE="mali-g720"
 readonly BIBLIOTECA="/usr/local/lib/${NOMBRE}"
 readonly ESTADO="/var/lib/${NOMBRE}"
+readonly MESA="${BIBLIOTECA}/mesa"
+# Una Mesa nueva espera acá hasta el próximo arranque: cambiarla con programas abiertos mezclaría versiones.
+readonly MESA_EN_ESPERA="${BIBLIOTECA}/mesa.en-espera"
 readonly OPCIONES="${ESTADO}/opciones"
 readonly ENTRADA_GRUB="/boot/grub/custom.cfg"
 readonly MARCA_ARRANQUE="mali_g720=nuevo"

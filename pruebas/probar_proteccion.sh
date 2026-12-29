@@ -59,6 +59,7 @@ falso systemctl ':'
 falso grub-script-check 'cat >/dev/null'
 falso grub-reboot 'echo "$1" >/estado/proximo'
 falso grub-editenv 'case "$*" in *unset*) rm -f /estado/proximo;; *) echo "next_entry=$(cat /estado/proximo 2>/dev/null)";; esac'
+falso python3 'case "$*" in *comprobar_mesa*) [[ ! -e /estado/mesa_falla ]];; *) exec /usr/bin/python3 "$@";; esac'
 falso modprobe 'echo "modprobe $*" >>/estado/modulos'
 falso insmod '[[ ! -e /estado/insmod_falla ]] && echo "insmod $*" >>/estado/modulos'
 
@@ -114,6 +115,18 @@ touch "${R}/dev/dri/card9" "${R}/estado/insmod_falla"; : >"${R}/estado/modulos"
 exigir "si el módulo nuevo no carga, sigue" arranque activar
 exigir "usa el módulo original" grep -qx "modprobe panthor" "${R}/estado/modulos"
 exigir "y la Mesa original" grep -q original "${L}/libvulkan_panfrost.so"
+
+rm "${R}/estado/insmod_falla"
+exigir "actualizar deja la Mesa en espera" mali actualizar /mesa
+exigir "sin tocar la que está en uso" test -d "${R}/usr/local/lib/mali-g720/mesa.en-espera"
+mali probar >/dev/null; reiniciar; touch "${R}/estado/mesa_falla"
+exigir "si la Mesa nueva no abre la GPU, sigue" arranque activar
+exigir "vuelve a la Mesa original" grep -q original "${L}/libvulkan_panfrost.so"
+rm "${R}/estado/mesa_falla"
+mali probar >/dev/null; reiniciar
+exigir "el arranque siguiente la usa" arranque activar
+exigir "la Mesa actualizada queda activa" grep -q nueva "${L}/libvulkan_panfrost.so"
+exigir "y no queda nada en espera" test ! -e "${R}/usr/local/lib/mali-g720/mesa.en-espera"
 
 reiniciar
 echo cambiado >>"${L}/libgbm.so.1.0.0"

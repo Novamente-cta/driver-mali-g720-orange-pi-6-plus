@@ -2,6 +2,7 @@
 # Driver nuevo de la Mali-G720, al lado del original y sin tocarlo.
 #
 #   sudo mali-g720 preparar [--mesa <carpeta>]   compila y deja todo listo, sin activarlo
+#   sudo mali-g720 actualizar <carpeta>          cambia la Mesa a partir del próximo arranque
 #   sudo mali-g720 probar                        lo usa sólo en el próximo arranque
 #   sudo mali-g720 mantener                      lo sigue usando mientras funcione
 #   sudo mali-g720 volver                        el próximo arranque es el original
@@ -15,7 +16,7 @@ AQUI=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 source "${AQUI}/comun.sh"
 readonly MANIFIESTO="${ESTADO}/originales.sha256"
 
-uso() { sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+uso() { sed -n '2,11s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 preparado() { [[ -f ${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko && -f ${ENTRADA_GRUB} ]]; }
 propia() { [[ ! -e $1 ]] || grep -q "${NOMBRE}" "$1"; }
 
@@ -53,6 +54,7 @@ compilar_modulo() {
 	rm -rf "${trabajo}"
 }
 
+# copiar_mesa <origen> <destino>
 copiar_mesa() {
 	local archivo
 	[[ -f $1/SHA256SUMS ]] || falla "falta SHA256SUMS en $1"
@@ -60,9 +62,24 @@ copiar_mesa() {
 	for archivo in "${BIBLIOTECAS_MESA[@]}"; do
 		[[ -f $1/${archivo} ]] || falla "falta ${archivo} en $1"
 	done
-	rm -rf "${BIBLIOTECA}/mesa"
-	install -d "${BIBLIOTECA}/mesa"
-	cp -r --no-preserve=ownership "$1/." "${BIBLIOTECA}/mesa/"
+	rm -rf "$2" "$2.copia"
+	install -d "$2.copia"
+	cp -r --no-preserve=ownership "$1/." "$2.copia/"
+	mv "$2.copia" "$2"
+}
+
+instalar_scripts() {
+	install -m 0644 "${AQUI}"/{comun.sh,entrada_grub.py,comprobar_mesa.py} "${BIBLIOTECA}/"
+	install -m 0755 "${AQUI}"/{arranque.sh,mali-g720} "${BIBLIOTECA}/"
+}
+
+actualizar() {
+	preparado || falla "primero corré «preparar»"
+	[[ ${AQUI} != "${BIBLIOTECA}" ]] || falla "corré scripts/mali-g720 desde el repositorio"
+	copiar_mesa "${1:?falta la carpeta de Mesa}" "${MESA_EN_ESPERA}"
+	instalar_scripts
+	verificar
+	echo "La Mesa nueva se empieza a usar en el próximo arranque con el driver nuevo."
 }
 
 preparar() {
@@ -80,9 +97,9 @@ preparar() {
 	archivos_originales | sed 's|^/||' | (cd / && xargs -d '\n' sha256sum) >"${MANIFIESTO}"
 
 	compilar_modulo
-	[[ -z ${mesa} ]] || copiar_mesa "${mesa}"
-	install -m 0644 "${AQUI}"/{comun.sh,entrada_grub.py} "${BIBLIOTECA}/"
-	install -m 0755 "${AQUI}"/{arranque.sh,mali-g720} "${BIBLIOTECA}/"
+	rm -rf "${MESA_EN_ESPERA}"
+	[[ -z ${mesa} ]] || copiar_mesa "${mesa}" "${MESA}"
+	instalar_scripts
 	ln -sfn "${BIBLIOTECA}/mali-g720" /usr/local/sbin/mali-g720
 	install -m 0644 "${AQUI}/systemd/mali-g720.service" /etc/systemd/system/
 	systemctl daemon-reload
@@ -143,6 +160,7 @@ estado() {
 	fi
 	fila "Preparado" "$(preparado && echo sí || echo no)"
 	fila "Próximo arranque" "$(grub-editenv list | grep -q "^next_entry=${NOMBRE}" && echo nuevo || echo original)"
+	[[ ! -d ${MESA_EN_ESPERA} ]] || fila "En espera" "otra Mesa, para el próximo arranque nuevo"
 	fila "Mantener" "$([[ -f ${ESTADO}/mantener ]] && echo sí || echo no)"
 	nodo_gpu >/dev/null || falla "la GPU no está disponible: el driver la retiró"
 	fila "Frecuencia pedida" "$(mhz "${devfreq}/cur_freq")"
@@ -160,7 +178,7 @@ estado() {
 orden=${1:-}
 shift || true
 case ${orden} in
-preparar | probar | mantener | volver | verificar | estado | quitar)
+preparar | actualizar | probar | mantener | volver | verificar | estado | quitar)
 	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
 	"${orden}" "$@"
 	;;

@@ -8,6 +8,9 @@ set -euo pipefail
 # shellcheck source=scripts/comun.sh
 source "$(dirname "${BASH_SOURCE[0]}")/comun.sh"
 
+# Segundos para que la Mesa nueva abra la GPU. Menos que TimeoutStartSec del servicio.
+readonly ESPERA_MESA=10
+
 cargar_modulo() {
 	local modulo="${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko"
 	local dependencias opciones=()
@@ -26,16 +29,24 @@ cargar_modulo() {
 
 superponer_mesa() {
 	local archivo
-	[[ -d ${BIBLIOTECA}/mesa ]] || return 0
+	if [[ -d ${MESA_EN_ESPERA} ]]; then
+		rm -rf "${MESA}"
+		mv "${MESA_EN_ESPERA}" "${MESA}"
+	fi
+	[[ -d ${MESA} ]] || return 0
 	for archivo in "${BIBLIOTECAS_MESA[@]}"; do
-		[[ -f ${BIBLIOTECA}/mesa/${archivo} && -f ${SISTEMA}/${archivo} ]] || {
+		[[ -f ${MESA}/${archivo} && -f ${SISTEMA}/${archivo} ]] || {
 			aviso "Mesa incompleta (${archivo}): se usa la del sistema"
 			return 0
 		}
 	done
 	for archivo in "${BIBLIOTECAS_MESA[@]}"; do
-		mount --bind "${BIBLIOTECA}/mesa/${archivo}" "${SISTEMA}/${archivo}"
+		mount --bind "${MESA}/${archivo}" "${SISTEMA}/${archivo}"
 	done
+	timeout --kill-after=1 "${ESPERA_MESA}" python3 -I "${BIBLIOTECA}/comprobar_mesa.py" "$(nodo_gpu)" || {
+		aviso "la Mesa nueva no puede abrir la GPU: se usa la del sistema"
+		for archivo in "${BIBLIOTECAS_MESA[@]}"; do umount "${SISTEMA}/${archivo}"; done
+	}
 }
 
 case ${1:-} in

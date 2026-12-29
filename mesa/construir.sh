@@ -43,7 +43,10 @@ export LDFLAGS="-Wl,-rpath,${DESTINO}" PATH="/usr/lib/llvm-${LLVM}/bin:/usr/lib/
 opciones=(
 	--buildtype=release -Db_ndebug=true --prefix=/usr --libdir=lib
 	'-Dplatforms=x11,wayland' -Dglvnd=enabled -Dglx=dri -Degl=enabled -Dgbm=enabled
-	'-Dgallium-drivers=panfrost,zink' -Dvulkan-drivers=panfrost
+	# Sin esto libgbm busca en /usr/lib/gbm, que en Ubuntu no existe, y el escritorio queda en la CPU.
+	"-Dgbm-backends-path=${DESTINO}/gbm"
+	# llvmpipe es el respaldo por CPU de las ventanas, como en la Mesa del sistema.
+	'-Dgallium-drivers=panfrost,zink,llvmpipe' -Dvulkan-drivers=panfrost
 	-Dgallium-rusticl=true -Dgallium-rusticl-enable-drivers=panfrost
 	-Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dbuild-tests=false
 )
@@ -64,6 +67,8 @@ find "${salida}" -type f -name '*.so*' -exec strip --strip-unneeded {} +
 # Todo lo que necesitan tiene que resolverse en un Ubuntu 26.04 con sus bibliotecas.
 faltan=$(find "${salida}" -type f -name '*.so*' -exec env LD_LIBRARY_PATH="${salida}" ldd {} + | grep 'not found' || true)
 [[ -z ${faltan} ]] || { echo "ERROR: dependencias sin resolver:" >&2; echo "${faltan}" >&2; exit 1; }
+
+grep -qF "${DESTINO}/gbm" "${salida}/libgbm.so.1" || { echo "ERROR: libgbm no busca en ${DESTINO}/gbm" >&2; exit 1; }
 
 cd "${salida}"
 echo "Mesa ${BASE} con $(find "${repositorio}/mesa/parches" -name '*.patch' | wc -l) parches" >VERSION
