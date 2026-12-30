@@ -124,13 +124,29 @@ carga, o la Mesa nueva no puede abrir la GPU, ese mismo arranque sigue con lo or
 La entrada de arranque es para el kernel con el que se preparó. Si cambiás de kernel, corré `volver`, reiniciá y repetí
 `preparar`.
 
-`preparar` y `actualizar` retienen en apt (`apt-mark hold`) los paquetes de Mesa que el driver nuevo reemplaza: sin eso,
-una actualización falla a mitad de camino al querer escribir sobre un archivo en uso. Mientras esté instalado, esos
-paquetes no se actualizan, tampoco por seguridad. `quitar` libera solo los que retuvo este comando.
-
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 
 > No suspendas el equipo con este driver: ese camino todavía no está probado.
+
+### La Mesa del sistema queda retenida
+
+El driver trae su propia Mesa, así que **no necesita la de Ubuntu al día**. En cambio, sí conviene que `apt` no la
+toque: con el driver nuevo en uso hay archivos montados encima de los originales, y una actualización que quiera
+reemplazarlos falla a mitad de camino.
+
+`preparar` y `actualizar` ya retienen esos paquetes. Para hacerlo a mano:
+
+```bash
+sudo apt-mark hold libegl-mesa0 libglx-mesa0 libgbm1 mesa-vulkan-drivers mesa-opencl-icd
+```
+
+- Es normal que `apt upgrade` los muestre en «No actualizando» o entre los retenidos: está bien contestar que sí al resto.
+- `apt-mark showhold` muestra lo que está retenido.
+- Mientras sigan retenidos no reciben actualizaciones, tampoco de seguridad.
+- `quitar` libera solo lo que retuvo el driver. Lo que retuviste a mano se libera con `sudo apt-mark unhold` y los mismos
+  nombres, ya desinstalado el driver.
+
+Las mejoras de Mesa para este driver se publican en su repositorio de APT y llegan con `apt upgrade`.
 
 ### Falla conocida
 
