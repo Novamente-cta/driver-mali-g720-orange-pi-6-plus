@@ -186,6 +186,17 @@ exigir "el arranque siguiente la usa" arranque activar
 exigir "la Mesa actualizada queda activa" grep -q nueva "${L}/libvulkan_panfrost.so"
 exigir "y no queda nada en espera" test ! -e "${R}/usr/local/lib/mali-g720/mesa.en-espera"
 
+mali volver >/dev/null; reiniciar
+exigir "probar --fijar arma un arranque" mali probar --fijar
+reiniciar; arranque activar >/dev/null
+exigir "apagar antes de tiempo" arranque apagar
+exigir "no alcanza para dejarlo fijo" proximo original
+mali probar --fijar >/dev/null; reiniciar; arranque activar >/dev/null
+exigir "confirmado el arranque" arranque confirmar
+exigir "queda fijo" proximo mali-g720-nuevo
+exigir "sin pedido pendiente" test ! -e "${R}/var/lib/mali-g720/fijar-al-confirmar"
+mali volver >/dev/null
+
 # El paquete de APT trae los guiones, el módulo y Mesa juntos, y al actualizarse renueva lo instalado.
 P="${R}/usr/lib/mali-g720"
 I="${R}/usr/local/lib/mali-g720"
@@ -237,4 +248,27 @@ exigir "usa la Mesa que trae" grep -qx "del paquete" "${I}/mesa/libvulkan_panfro
 exigir "la copia instalada delega en el paquete" dentro /usr/local/lib/mali-g720/mali-g720 preparar
 exigir "quitar" paquete quitar
 exigir "y lo original sigue igual" test "$(suma)" == "${antes}"
+
+# instalar.sh, lo que corre una persona con «curl ... | sudo bash».
+echo VERSION_CODENAME=resolute >"${R}/etc/os-release"
+mkdir -p "${R}/etc/apt/sources.list.d"
+falso dpkg 'echo arm64'
+falso curl 'while [[ $1 != -o ]]; do shift; done; echo llave >"$2"'
+falso apt-get 'echo "apt-get $*" >>/estado/apt'
+instalar() { dentro bash <"${R}/repo/paquete/instalar.sh"; }
+reiniciar
+exigir "instalar.sh corre por la entrada estándar" instalar
+exigir "agrega el repositorio" grep -q "signed-by=/etc/apt/keyrings/mali-g720.asc" "${R}/etc/apt/sources.list.d/mali-g720.list"
+exigir "instala el paquete" grep -qx "apt-get install --yes mali-g720" "${R}/estado/apt"
+exigir "retiene la Mesa y lo anota" grep -qx mesa-vulkan-drivers "${R}/var/lib/mali-g720/retenidos"
+exigir "deja armado el próximo arranque" proximo mali-g720-nuevo
+reiniciar; arranque activar >/dev/null; arranque confirmar >/dev/null
+exigir "si sale bien, queda como el de siempre" proximo mali-g720-nuevo
+reiniciar; arranque activar >/dev/null
+exigir "correrlo de nuevo no falla" instalar
+arranque confirmar >/dev/null
+exigir "ni deshace lo elegido" proximo mali-g720-nuevo
+mali volver >/dev/null; reiniciar
+exigir "quitar libera lo que retuvo instalar.sh" paquete quitar
+exigir "y queda lo que ya estaba" test "$(retenidos)" == "libgbm1"
 echo "BIEN"

@@ -21,3 +21,13 @@ usuario tiene que volver a bajar la pública.
 ## Sin probar
 
 Actualizar con `apt upgrade` en la placa real y reiniciar con la versión nueva.
+
+## Instalación con un solo guion (`paquete/instalar.sh`)
+
+- Un paquete retenido y sin instalar no se puede instalar: primero `apt-get install --no-upgrade` y después `apt-mark hold`.
+- Corre por la entrada estándar (`curl | sudo bash`): todo va en una función y `apt` lee de `/dev/null`.
+- Termina con `probar --fijar`: queda como driver de siempre solo si el arranque se confirma a los 45 s. Un apagado antes
+  de tiempo no alcanza. Queda un caso: arranca bien pero sin imagen; se sale con `mali-g720 volver`.
+- En un contenedor, `grub-editenv` falla: ahí se reemplaza por uno vacío.
+
+Sin probar: el guion completo en una placa sin el driver.

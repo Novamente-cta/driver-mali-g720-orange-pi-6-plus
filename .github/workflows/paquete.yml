@@ -62,7 +62,7 @@ jobs:
       - name: Herramientas
         run: |
           apt-get update
-          apt-get install --yes --no-install-recommends ca-certificates apt-utils gnupg
+          apt-get install --yes --no-install-recommends ca-certificates curl apt-utils gnupg
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:

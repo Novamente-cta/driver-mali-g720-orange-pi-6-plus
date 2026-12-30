@@ -16,4 +16,4 @@ apt-ftparchive -o APT::FTPArchive::Release::Origin=Novamente -o APT::FTPArchive:
 install -m 0644 "${publicacion}" Release
 gpg --batch --yes --clearsign -o InRelease Release
 gpg --batch --yes --armor --detach-sign -o Release.gpg Release
-install -m 0644 "${repositorio}/paquete/mali-g720.asc" mali-g720.asc
+install -m 0644 "${repositorio}"/paquete/{mali-g720.asc,instalar.sh} .

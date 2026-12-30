@@ -54,26 +54,25 @@ El detalle y la evidencia están en [docs/diagnostico.md](docs/diagnostico.md).
 
 ## Instalar con APT
 
-Para Ubuntu 26.04 ARM64 con el kernel 6.19 de la placa y sus encabezados instalados. Se agregan una vez la llave y el
-repositorio, y desde ahí las versiones nuevas llegan con `apt upgrade`.
+Para la Orange Pi 6 Plus con Ubuntu 26.04 y kernel 6.19. Un solo comando y un reinicio:
 
 ```bash
-sudo curl -fsSL https://novamente-cta.github.io/driver-mali-g720-orange-pi-6-plus/mali-g720.asc -o /usr/share/keyrings/mali-g720.asc
+curl -fsSL https://novamente-cta.github.io/driver-mali-g720-orange-pi-6-plus/instalar.sh | sudo bash
 ```
 
 ```bash
-echo "deb [arch=arm64 signed-by=/usr/share/keyrings/mali-g720.asc] https://novamente-cta.github.io/driver-mali-g720-orange-pi-6-plus/ ./" | sudo tee /etc/apt/sources.list.d/mali-g720.list
+sudo reboot
 ```
 
-```bash
-sudo apt update && sudo apt install mali-g720
-```
+El guion agrega la llave y el repositorio de APT, retiene la Mesa del sistema, instala los encabezados del kernel si
+faltan, instala el paquete y compila el módulo del kernel. **No reemplaza el kernel:** el módulo nuevo vive aparte y se
+carga solo en el arranque nuevo. Si ese primer arranque sale bien, queda como el driver de siempre; si no termina de
+arrancar, vuelve el original.
 
-```bash
-sudo mali-g720 preparar
-```
+Si arranca pero no ves el escritorio, corré `sudo mali-g720 volver` por SSH o desde una consola y reiniciá.
 
-Después seguí con `probar` y `fijar`, como en «Usar». Instalar el paquete no activa nada.
+Antes de correrlo con `sudo` podés leerlo: es [paquete/instalar.sh](paquete/instalar.sh). Desde ahí, las versiones nuevas
+llegan con `sudo apt update && sudo apt upgrade`.
 
 - Una versión nueva se empieza a usar al reiniciar y respeta lo elegido. Si ese arranque no termina bien, el siguiente es el
   original.
@@ -104,6 +103,7 @@ Para volver al original, `sudo mali-g720 volver` y reiniciar. Con `fijar` se vue
 | Orden | Qué hace |
 | --- | --- |
 | `sudo mali-g720 estado` | Driver en uso, frecuencia pedida y real, caídas |
+| `sudo mali-g720 probar --fijar` | Lo usa en el próximo arranque y, si sale bien, queda |
 | `sudo mali-g720 fijar` | Usa siempre el driver nuevo, desde el próximo arranque |
 | `sudo mali-g720 volver` | Usa siempre el original, desde el próximo arranque |
 | `sudo scripts/mali-g720 actualizar <carpeta>` | Cambia la Mesa a partir del próximo arranque con el driver nuevo |

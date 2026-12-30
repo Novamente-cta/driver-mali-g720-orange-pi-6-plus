@@ -3,7 +3,7 @@
 #
 #   sudo mali-g720 preparar [--mesa <carpeta>]   compila y deja todo listo, sin activarlo
 #   sudo mali-g720 actualizar <carpeta>          cambia la Mesa a partir del próximo arranque
-#   sudo mali-g720 probar                        lo usa sólo en el próximo arranque
+#   sudo mali-g720 probar [--fijar]              lo usa en el próximo arranque; con --fijar, si sale bien, queda
 #   sudo mali-g720 fijar                         lo deja como el driver de siempre
 #   sudo mali-g720 frecuencia <mín> <máx>        rango en MHz con el driver nuevo; sin números, el del sistema
 #   sudo mali-g720 volver                        vuelve al original, hasta que se elija otra cosa
@@ -178,7 +178,7 @@ preparar() {
 	instalar_servicios
 	instalar_entrada
 	# Un módulo recién compilado se prueba antes de dejarlo fijo.
-	rm -f "${PROBADO}"
+	rm -f "${PROBADO}" "${FIJAR_AL_CONFIRMAR}"
 	elegir original
 	retener_paquetes
 
@@ -188,9 +188,16 @@ preparar() {
 
 probar() {
 	preparado || falla "primero corré «preparar»"
+	[[ $# -eq 0 || ($# -eq 1 && $1 == --fijar) ]] || falla "uso: mali-g720 probar [--fijar]"
 	verificar
+	rm -f "${FIJAR_AL_CONFIRMAR}"
 	grub-reboot "${NOMBRE}-nuevo"
-	echo "El próximo arranque usa el driver nuevo, una sola vez. El siguiente vuelve al original."
+	if [[ ${1:-} == --fijar ]]; then
+		touch "${FIJAR_AL_CONFIRMAR}"
+		echo "El próximo arranque usa el driver nuevo. Si sale bien, queda como el de siempre; si no, vuelve el original."
+	else
+		echo "El próximo arranque usa el driver nuevo, una sola vez. El siguiente vuelve al original."
+	fi
 }
 
 fijar() {
@@ -223,18 +230,23 @@ frecuencia() {
 
 volver() {
 	grub-editenv - unset next_entry
+	rm -f "${FIJAR_AL_CONFIRMAR}"
 	elegir original
 	echo "Desde el próximo arranque se usa el driver original. Para el nuevo: sudo mali-g720 fijar"
 }
 
 quitar() {
 	arranque_nuevo && falla "está en uso: corré «volver», reiniciá y repetí"
-	(verificar) || aviso "se quita igual: este driver no escribe en esos archivos"
+	[[ ! -s ${MANIFIESTO} ]] || (verificar) || aviso "se quita igual: este driver no escribe en esos archivos"
 	volver
-	systemctl disable --quiet "${SERVICIOS[@]}"
 	propia "${ENTRADA_GRUB}" && rm -f "${ENTRADA_GRUB}"
-	rm -f "${SERVICIOS[@]/#//etc/systemd/system/}" /usr/local/sbin/mali-g720
-	systemctl daemon-reload
+	# Sin haber preparado no hay servicios, pero sí puede haber paquetes retenidos por «instalar.sh».
+	if [[ -f /etc/systemd/system/${NOMBRE}.service ]]; then
+		systemctl disable --quiet "${SERVICIOS[@]}"
+		rm -f "${SERVICIOS[@]/#//etc/systemd/system/}"
+		systemctl daemon-reload
+	fi
+	rm -f /usr/local/sbin/mali-g720
 	liberar_paquetes
 	rm -rf "${BIBLIOTECA}" "${ESTADO}"
 	echo "Quitado."

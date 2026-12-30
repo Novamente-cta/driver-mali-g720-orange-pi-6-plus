@@ -77,6 +77,11 @@ confirmar)
 	sleep "${ESPERA_CONFIRMAR}"
 	arranco_bien || falla "el driver nuevo no quedó funcionando: el próximo arranque es el original"
 	confirmar
+	# Sólo acá: un apagado antes de tiempo no alcanza para dejarlo fijo.
+	if [[ -f ${FIJAR_AL_CONFIRMAR} ]]; then
+		elegir fijo
+		rm -f "${FIJAR_AL_CONFIRMAR}"
+	fi
 	;;
 *) falla "uso: $0 activar|frecuencia|confirmar|apagar" ;;
 esac

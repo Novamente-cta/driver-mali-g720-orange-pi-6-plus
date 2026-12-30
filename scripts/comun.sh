@@ -15,6 +15,8 @@ readonly OPCIONES="${ESTADO}/opciones"
 readonly FRECUENCIA="${ESTADO}/frecuencia"
 # Existe si alguna vez terminó de arrancar bien con el driver nuevo.
 readonly PROBADO="${ESTADO}/probado"
+# Lo deja «probar --fijar»: si ese arranque sale bien, el driver nuevo queda como el de siempre.
+readonly FIJAR_AL_CONFIRMAR="${ESTADO}/fijar-al-confirmar"
 readonly ENTRADA_GRUB="/boot/grub/custom.cfg"
 readonly MARCA_ARRANQUE="mali_g720=nuevo"
 readonly GPU="/sys/devices/platform/soc@0/15000000.gpu"
