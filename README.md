@@ -94,6 +94,10 @@ carga, o la Mesa nueva no puede abrir la GPU, ese mismo arranque sigue con lo or
 La entrada de arranque es para el kernel con el que se preparó. Si cambiás de kernel, corré `volver`, reiniciá y repetí
 `preparar`.
 
+`preparar` y `actualizar` retienen en apt (`apt-mark hold`) los paquetes de Mesa que el driver nuevo reemplaza: sin eso,
+una actualización falla a mitad de camino al querer escribir sobre un archivo en uso. Mientras esté instalado, esos
+paquetes no se actualizan, tampoco por seguridad. `quitar` libera solo los que retuvo este comando.
+
 El ciclo completo se prueba en un sistema simulado con `sudo pruebas/probar_proteccion.sh`.
 
 > No suspendas el equipo con este driver: ese camino todavía no está probado.

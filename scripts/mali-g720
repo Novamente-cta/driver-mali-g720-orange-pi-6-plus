@@ -16,6 +16,8 @@ AQUI=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/comun.sh
 source "${AQUI}/comun.sh"
 readonly MANIFIESTO="${ESTADO}/originales.sha256"
+# Paquetes que retuvo este comando. Los que ya estaban retenidos no se anotan ni se sueltan.
+readonly RETENIDOS="${ESTADO}/retenidos"
 readonly SERVICIOS=("${NOMBRE}.service" "${NOMBRE}-frecuencia.service" "${NOMBRE}-confirmar.service")
 
 uso() { sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
@@ -42,6 +44,29 @@ verificar() {
 	rmdir "${raiz}"
 	((resultado == 0)) || falla "algún archivo original cambió desde que se preparó"
 	echo "Lo original está intacto: $(wc -l <"${MANIFIESTO}") archivos iguales byte por byte."
+}
+
+# Una actualización no puede reemplazar un archivo que tiene otro montado encima: apt quedaría a medias.
+retener_paquetes() {
+	local archivo duenio paquete retenidos
+	for archivo in "${BIBLIOTECAS_MESA[@]}"; do
+		duenio=$(dpkg-query -S "${SISTEMA}/${archivo}") || {
+			aviso "${archivo} no es de ningún paquete: no se retiene"
+			continue
+		}
+		paquete=${duenio%%:*}
+		retenidos=$(apt-mark showhold)
+		! grep -qx "${paquete}" <<<"${retenidos}" || continue
+		apt-mark hold "${paquete}" >/dev/null
+		echo "${paquete}" >>"${RETENIDOS}"
+	done
+}
+
+liberar_paquetes() {
+	local paquetes
+	[[ -s ${RETENIDOS} ]] || return 0
+	mapfile -t paquetes <"${RETENIDOS}"
+	apt-mark unhold "${paquetes[@]}" >/dev/null
 }
 
 compilar_modulo() {
@@ -98,6 +123,7 @@ actualizar() {
 	instalar_scripts
 	instalar_servicios
 	instalar_entrada
+	retener_paquetes
 	verificar
 	echo "La Mesa nueva se empieza a usar en el próximo arranque con el driver nuevo."
 }
@@ -123,6 +149,7 @@ preparar() {
 	# Un módulo recién compilado se prueba antes de dejarlo fijo.
 	rm -f "${PROBADO}"
 	elegir original
+	retener_paquetes
 
 	verificar
 	echo "Listo y sin activar. Para usarlo una vez: sudo mali-g720 probar"
@@ -177,6 +204,7 @@ quitar() {
 	propia "${ENTRADA_GRUB}" && rm -f "${ENTRADA_GRUB}"
 	rm -f "${SERVICIOS[@]/#//etc/systemd/system/}" /usr/local/sbin/mali-g720
 	systemctl daemon-reload
+	liberar_paquetes
 	rm -rf "${BIBLIOTECA}" "${ESTADO}"
 	echo "Quitado."
 }

@@ -73,6 +73,19 @@ falso sleep ':'
 falso python3 'case "$*" in *comprobar_mesa*) [[ ! -e /estado/mesa_falla ]];; *) exec /usr/bin/python3 "$@";; esac'
 falso modprobe 'echo "modprobe $*" >>/estado/modulos'
 falso insmod '[[ ! -e /estado/insmod_falla ]] && echo "insmod $*" >>/estado/modulos'
+falso dpkg-query 'case $2 in
+*libRusticl*) echo "mesa-opencl-icd: $2" ;;
+*libvulkan*) echo "mesa-vulkan-drivers:arm64: $2" ;;
+*) echo "libgbm1:arm64: $2" ;; esac'
+falso apt-mark 'H=/estado/retenidos; orden=$1; shift
+case $orden in
+showhold) cat "$H" ;;
+hold) printf "%s\n" "$@" >>"$H" ;;
+unhold) for p; do sed -i "/^$p\$/d" "$H"; done ;;
+*) exit 1 ;; esac'
+# Una retención que ya estaba antes de instalar.
+echo libgbm1 >"${R}/estado/retenidos"
+retenidos() { sort "${R}/estado/retenidos" | xargs; }
 
 linea() { echo "$1" >"${T}/cmdline"; }
 dentro() { chroot "${R}" env PATH=/falsos:/usr/sbin:/usr/bin "$@"; }
@@ -103,6 +116,7 @@ antes=$(suma)
 exigir "preparar deja todo listo" mali preparar --mesa /mesa
 exigir "preparar no activa nada" proximo original
 exigir "preparar no cambia lo original" test "$(suma)" == "${antes}"
+exigir "retiene los paquetes que reemplaza, una sola vez" test "$(retenidos)" == "libgbm1 mesa-opencl-icd mesa-vulkan-drivers"
 exigir_falla "fijar se rechaza sin haber probado" mali fijar
 exigir "la entrada de GRUB elige sola el driver fijo" grep -q "set default=mali-g720-nuevo" "${R}/boot/grub/custom.cfg"
 
@@ -135,6 +149,7 @@ reiniciar
 exigir "tras un cuelgue trabajando, sigue el nuevo" grep -q mali_g720 "${T}/cmdline"
 exigir "actualizar desde el driver nuevo no duplica la entrada" mali actualizar /mesa
 exigir "hay una sola" test "$(grep -c "mali_g720=nuevo" "${R}/boot/grub/custom.cfg")" == 1
+exigir "actualizar no repite las retenciones" test "$(retenidos)" == "libgbm1 mesa-opencl-icd mesa-vulkan-drivers"
 rm -r "${R}/usr/local/lib/mali-g720/mesa.en-espera"
 reiniciar
 exigir "si se cuelga antes de confirmar, vuelve el original" grep -vq mali_g720 "${T}/cmdline"
@@ -176,6 +191,7 @@ exigir_falla "verificar detecta un cambio en lo original" mali verificar
 echo "original libgbm.so.1.0.0" >"${L}/libgbm.so.1.0.0"
 exigir "quitar" mali quitar
 exigir "no queda nada" test -z "$(find "${R}"/{usr/local/lib,usr/local/sbin,var/lib,etc/systemd/system} -mindepth 1)"
+exigir "libera lo que retuvo y respeta lo que ya estaba" test "$(retenidos)" == "libgbm1"
 exigir "ni la entrada de GRUB" test ! -e "${R}/boot/grub/custom.cfg"
 exigir "lo original quedó igual que al principio" test "$(suma)" == "${antes}"
 echo "BIEN"
