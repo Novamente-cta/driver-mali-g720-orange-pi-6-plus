@@ -69,16 +69,19 @@ liberar_paquetes() {
 	apt-mark unhold "${paquetes[@]}" >/dev/null
 }
 
+# Devuelve 1 si no se puede, sin cortar: al renovar se sigue con el módulo anterior. Cada paso comprueba lo suyo porque
+# «set -e» no rige dentro de una función llamada con «||».
 compilar_modulo() {
-	local fuente="${AQUI}/../kernel" trabajo
-	[[ -d ${fuente} ]] || falla "«preparar» se corre desde la carpeta del repositorio"
-	[[ -d /lib/modules/${KERNEL}/build ]] || falla "faltan los encabezados del kernel ${KERNEL}"
-	[[ ${KERNEL} == 6.19.* ]] || falla "el módulo es para Linux 6.19, no para ${KERNEL}"
+	local fuente="${AQUI}/../kernel" trabajo resultado=0
+	[[ -d ${fuente} ]] || { aviso "falta el código del módulo: corré esto desde el repositorio"; return 1; }
+	[[ -d /lib/modules/${KERNEL}/build ]] || { aviso "faltan los encabezados del kernel ${KERNEL}"; return 1; }
+	[[ ${KERNEL} == 6.19.* ]] || { aviso "el módulo es para Linux 6.19, no para ${KERNEL}"; return 1; }
 	trabajo=$(mktemp -d)
-	cp "${fuente}"/{*.c,*.h,Kbuild,Makefile} "${trabajo}/"
-	make -s -C "${trabajo}" KVER="${KERNEL}" modules
-	install -D -m 0644 "${trabajo}/panthor.ko" "${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko"
+	{ cp "${fuente}"/{*.c,*.h,Kbuild,Makefile} "${trabajo}/" &&
+		make -s -C "${trabajo}" KVER="${KERNEL}" modules &&
+		install -D -m 0644 "${trabajo}/panthor.ko" "${BIBLIOTECA}/modulo/${KERNEL}/panthor.ko"; } || resultado=1
 	rm -rf "${trabajo}"
+	return "${resultado}"
 }
 
 # copiar_mesa <origen> <destino>
@@ -109,10 +112,10 @@ instalar_servicios() {
 instalar_entrada() {
 	local linea entrada
 	read -r linea </proc/cmdline
-	entrada=$(python3 -I "${AQUI}/entrada_grub.py" /boot/grub/grub.cfg "${linea}")
-	grub-script-check <<<"${entrada}"
-	echo "${entrada}" >"${ENTRADA_GRUB}.nueva"
-	mv "${ENTRADA_GRUB}.nueva" "${ENTRADA_GRUB}"
+	entrada=$(python3 -I "${AQUI}/entrada_grub.py" /boot/grub/grub.cfg "${linea}") || return 1
+	grub-script-check <<<"${entrada}" || return 1
+	echo "${entrada}" >"${ENTRADA_GRUB}.nueva" || return 1
+	mv "${ENTRADA_GRUB}.nueva" "${ENTRADA_GRUB}" || return 1
 	sync "${ENTRADA_GRUB}"
 }
 
@@ -128,8 +131,36 @@ actualizar() {
 	echo "La Mesa nueva se empieza a usar en el próximo arranque con el driver nuevo."
 }
 
+# Lo llama el paquete de APT al actualizarse. Corre dentro de dpkg: no puede tocar las retenciones, porque el candado
+# está tomado, ni exigir el arranque original. Deja todo para el próximo arranque y respeta lo elegido.
+renovar() {
+	local nueva="${AQUI}/../bibliotecas"
+	if [[ ! -f ${ENTRADA_GRUB} ]]; then
+		echo "Instalado y sin activar. Para prepararlo: sudo mali-g720 preparar"
+		return 0
+	fi
+	if cmp -s "${nueva}/SHA256SUMS" "${MESA}/SHA256SUMS"; then
+		rm -rf "${MESA_EN_ESPERA}"
+	else
+		copiar_mesa "${nueva}" "${MESA_EN_ESPERA}"
+	fi
+	instalar_scripts
+	instalar_servicios
+	if ! compilar_modulo; then
+		aviso "queda el módulo anterior. Para este kernel: volvé al original y corré «sudo mali-g720 preparar»"
+	elif ! instalar_entrada; then
+		aviso "no se pudo actualizar la entrada de GRUB: queda la anterior"
+	fi
+	echo "Actualizado. Se empieza a usar en el próximo arranque con el driver nuevo."
+}
+
 preparar() {
 	local mesa=""
+	# La copia instalada no tiene el código del módulo: si el driver vino por APT, se usa el del paquete.
+	if [[ ! -d ${AQUI}/../kernel && -x ${PAQUETE}/scripts/mali-g720 ]]; then
+		exec "${PAQUETE}/scripts/mali-g720" preparar "$@"
+	fi
+	[[ ! -f ${AQUI}/../bibliotecas/SHA256SUMS ]] || mesa="${AQUI}/../bibliotecas"
 	if [[ ${1:-} == --mesa ]]; then mesa=${2:?falta la carpeta de Mesa}; fi
 	[[ $(uname -m) == aarch64 && -d ${GPU} ]] || falla "este driver es para la Orange Pi 6 Plus"
 	arranque_nuevo && falla "preparalo desde el arranque original"
@@ -139,7 +170,7 @@ preparar() {
 	# Rutas relativas: verificar() las busca debajo de otra raíz.
 	archivos_originales | sed 's|^/||' | (cd / && xargs -d '\n' sha256sum) >"${MANIFIESTO}"
 
-	compilar_modulo
+	compilar_modulo || falla "no se pudo compilar el módulo"
 	rm -rf "${MESA_EN_ESPERA}"
 	[[ -z ${mesa} ]] || copiar_mesa "${mesa}" "${MESA}"
 	instalar_scripts
@@ -252,7 +283,7 @@ estado() {
 orden=${1:-}
 shift || true
 case ${orden} in
-preparar | actualizar | probar | fijar | frecuencia | volver | verificar | estado | quitar)
+preparar | actualizar | renovar | probar | fijar | frecuencia | volver | verificar | estado | quitar)
 	[[ ${EUID} -eq 0 ]] || falla "hay que correrlo con sudo"
 	"${orden}" "$@"
 	;;

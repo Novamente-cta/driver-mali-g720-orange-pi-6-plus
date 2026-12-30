@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+/usr/lib/mali-g720/scripts/mali-g720 renovar

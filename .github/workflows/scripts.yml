@@ -3,7 +3,7 @@ name: Scripts
 on:
   push:
     branches: [main]
-    paths: ["kernel/**", "mesa/**", "scripts/**", "pruebas/**", ".github/workflows/scripts.yml"]
+    paths: ["kernel/**", "mesa/**", "scripts/**", "pruebas/**", "paquete/**", ".github/workflows/scripts.yml"]
   pull_request:
 
 permissions:
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Revisar los scripts
-        run: shellcheck -x scripts/mali-g720 scripts/*.sh pruebas/*.sh pruebas/vulkan/*.sh mesa/*.sh
+        run: shellcheck -x scripts/mali-g720 scripts/*.sh pruebas/*.sh pruebas/vulkan/*.sh mesa/*.sh paquete/*.sh paquete/postinst paquete/prerm
       - name: La protección vuelve siempre al driver original
         run: sudo pruebas/probar_proteccion.sh
 

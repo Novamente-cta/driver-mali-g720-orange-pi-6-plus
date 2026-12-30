@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+[ "$1" = remove ] || exit 0
+# «quitar» deshace el arranque y las retenciones, y dentro de dpkg no puede: se corre antes.
+if [ -e /var/lib/mali-g720/originales.sha256 ]; then
+	echo "mali-g720: el driver está preparado. Corré antes «sudo mali-g720 quitar»." >&2
+	exit 1
+fi

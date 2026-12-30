@@ -52,7 +52,37 @@ El detalle y la evidencia están en [docs/diagnostico.md](docs/diagnostico.md).
 - Un compilador de C y `make`.
 - Para Mesa, **Ubuntu 26.04** (o Armbian con esa base) ARM64.
 
+## Instalar con APT
+
+Para Ubuntu 26.04 ARM64 con el kernel 6.19 de la placa y sus encabezados instalados. Se agregan una vez la llave y el
+repositorio, y desde ahí las versiones nuevas llegan con `apt upgrade`.
+
+```bash
+sudo curl -fsSL https://novamente-cta.github.io/driver-mali-g720-orange-pi-6-plus/mali-g720.asc -o /usr/share/keyrings/mali-g720.asc
+```
+
+```bash
+echo "deb [arch=arm64 signed-by=/usr/share/keyrings/mali-g720.asc] https://novamente-cta.github.io/driver-mali-g720-orange-pi-6-plus/ ./" | sudo tee /etc/apt/sources.list.d/mali-g720.list
+```
+
+```bash
+sudo apt update && sudo apt install mali-g720
+```
+
+```bash
+sudo mali-g720 preparar
+```
+
+Después seguí con `probar` y `fijar`, como en «Usar». Instalar el paquete no activa nada.
+
+- Una versión nueva se empieza a usar al reiniciar y respeta lo elegido. Si ese arranque no termina bien, el siguiente es el
+  original.
+- Para desinstalar: `sudo mali-g720 quitar` y después `sudo apt remove mali-g720`.
+- La huella de la llave es `5FE7 5484 CB27 67B4 AA11 08BD 5657 3679 C1CC B607`.
+
 ## Usar
+
+Sin APT, desde el código:
 
 El driver nuevo vive al lado del original y **no reemplaza ningún archivo del sistema**. Se elige en cada arranque.
 

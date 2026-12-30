@@ -1,0 +1,97 @@
+name: Paquete
+
+on:
+  push:
+    branches: [main]
+    paths: ["mesa/**", "kernel/**", "scripts/**", "paquete/**", ".github/workflows/paquete.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paquete-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mesa:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    container: ubuntu:26.04
+    steps:
+      # Va antes de bajar el código: sin git, checkout no trae la historia que fecha la versión.
+      - name: Git
+        run: apt-get update && apt-get install --yes --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v7
+      - name: Guardar las compilaciones parciales
+        uses: actions/cache@v6
+        with:
+          path: ccache
+          key: ccache-${{ hashFiles('mesa/**') }}
+          restore-keys: ccache-
+      - name: Armar Mesa
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/ccache
+        run: |
+          mesa/construir.sh salida
+          # Los artefactos no guardan enlaces simbólicos ni permisos.
+          tar -C salida -czf mesa-arm64.tar.gz .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mesa-arm64
+          path: mesa-arm64.tar.gz
+          if-no-files-found: error
+      # Acá están las bibliotecas que enlaza Mesa, y dpkg-shlibdeps las necesita para anotar las dependencias.
+      - name: Armar el .deb
+        run: |
+          apt-get install --yes --no-install-recommends dpkg-dev
+          paquete/armar.sh salida deb
+          dpkg-deb --info deb/*.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paquete-deb
+          path: deb/*.deb
+          if-no-files-found: error
+
+  # Contenedor limpio: si al paquete le falta una dependencia, la instalación de prueba lo descubre.
+  paquete:
+    needs: mesa
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:26.04
+    steps:
+      - name: Herramientas
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates apt-utils gnupg
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: paquete-deb
+          path: sitio
+      - name: Firmar el repositorio de APT
+        env:
+          APT_LLAVE: ${{ secrets.APT_LLAVE }}
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          printf '%s\n' "$APT_LLAVE" | gpg --batch --quiet --import
+          paquete/indexar.sh sitio
+          rm -rf "$GNUPGHOME"
+      - name: Instalar desde el repositorio firmado
+        run: paquete/probar_instalacion.sh sitio
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: sitio
+
+  publicar:
+    needs: paquete
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v5

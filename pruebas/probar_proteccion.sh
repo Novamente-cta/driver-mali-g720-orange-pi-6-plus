@@ -36,7 +36,7 @@ done
 mkdir "${R}/proc-real" && mount --rbind /proc "${R}/proc-real"
 ln -s /proc-real/self "${R}/proc/self"
 mount --rbind /dev/null "$(touch "${R}/dev/null" && echo "${R}/dev/null")"
-cp -r "${RAIZ}"/{scripts,kernel} "${R}/repo/"
+cp -r "${RAIZ}"/{scripts,kernel,paquete} "${R}/repo/"
 
 readonly K=6.19.0-simulado
 readonly M="${R}/usr/lib/modules/${K}"
@@ -60,7 +60,8 @@ printf 'menuentry "otra" {\n\tlinux /otro x\n}\nmenuentry "la de siempre" --id s
 falso() { printf '#!/bin/bash\n%s\n' "$2" >"${R}/falsos/$1"; chmod +x "${R}/falsos/$1"; }
 falso uname "case \$1 in -m) echo aarch64;; *) echo ${K};; esac"
 falso modinfo "case \"\$*\" in *depends*) echo gpu-sched,drm_exec;; *) echo /usr/lib/modules/${K}/kernel/panthor.ko;; esac"
-falso make 'while [[ $1 != -C ]]; do shift; done; echo nuevo >"$2/panthor.ko"'
+falso make '[[ ! -e /estado/make_falla ]] || exit 1
+while [[ $1 != -C ]]; do shift; done; echo nuevo >"$2/panthor.ko"'
 falso systemctl ':'
 falso grub-script-check 'cat >/dev/null'
 falso grub-reboot 'grub-editenv - set "next_entry=$1"'
@@ -185,6 +186,39 @@ exigir "el arranque siguiente la usa" arranque activar
 exigir "la Mesa actualizada queda activa" grep -q nueva "${L}/libvulkan_panfrost.so"
 exigir "y no queda nada en espera" test ! -e "${R}/usr/local/lib/mali-g720/mesa.en-espera"
 
+# El paquete de APT trae los guiones, el módulo y Mesa juntos, y al actualizarse renueva lo instalado.
+P="${R}/usr/lib/mali-g720"
+I="${R}/usr/local/lib/mali-g720"
+mkdir -p "${P}"
+cp -r "${R}/repo/scripts" "${R}/repo/kernel" "${P}/"
+cp -r "${R}/mesa" "${P}/bibliotecas"
+paquete() { dentro /usr/lib/mali-g720/scripts/mali-g720 "$@"; }
+mali fijar >/dev/null; reiniciar; arranque activar >/dev/null
+exigir "renovar con la misma Mesa" paquete renovar
+exigir "no deja nada en espera" test ! -e "${I}/mesa.en-espera"
+echo "del paquete" >"${P}/bibliotecas/libvulkan_panfrost.so"
+(cd "${P}/bibliotecas" && sha256sum "${bibliotecas[@]}" >SHA256SUMS)
+exigir "renovar desde el driver nuevo" paquete renovar
+exigir "la Mesa del paquete queda en espera" grep -qx "del paquete" "${I}/mesa.en-espera/libvulkan_panfrost.so"
+exigir "sin cambiar la que está en uso" grep -q nueva "${L}/libvulkan_panfrost.so"
+exigir "respeta lo elegido" test "$(variable mali_g720)" == intento
+exigir "no toca las retenciones" test "$(retenidos)" == "libgbm1 mesa-opencl-icd mesa-vulkan-drivers"
+arranque confirmar >/dev/null; reiniciar; arranque activar >/dev/null
+exigir "el arranque siguiente usa la del paquete" grep -qx "del paquete" "${L}/libvulkan_panfrost.so"
+echo anterior >"${I}/modulo/${K}/panthor.ko"
+cp "${R}/boot/grub/custom.cfg" "${T}/entrada"
+touch "${R}/estado/make_falla"
+exigir "si el módulo no compila, la actualización sigue" paquete renovar
+exigir "queda el módulo anterior" grep -qx anterior "${I}/modulo/${K}/panthor.ko"
+rm "${R}/estado/make_falla"
+cp "${R}/boot/grub/grub.cfg" "${T}/grub.cfg"
+echo 'menuentry "otra" {' >"${R}/boot/grub/grub.cfg"
+exigir "si no encuentra la entrada de arranque, sigue" paquete renovar
+exigir "y conserva la que había" cmp -s "${T}/entrada" "${R}/boot/grub/custom.cfg"
+cp "${T}/grub.cfg" "${R}/boot/grub/grub.cfg"
+exigir_falla "con el driver preparado, el paquete no se deja quitar" dentro sh /repo/paquete/prerm remove
+exigir "pero sí actualizar" dentro sh /repo/paquete/prerm upgrade
+
 reiniciar
 echo cambiado >>"${L}/libgbm.so.1.0.0"
 exigir_falla "verificar detecta un cambio en lo original" mali verificar
@@ -194,4 +228,13 @@ exigir "no queda nada" test -z "$(find "${R}"/{usr/local/lib,usr/local/sbin,var/
 exigir "libera lo que retuvo y respeta lo que ya estaba" test "$(retenidos)" == "libgbm1"
 exigir "ni la entrada de GRUB" test ! -e "${R}/boot/grub/custom.cfg"
 exigir "lo original quedó igual que al principio" test "$(suma)" == "${antes}"
+exigir "sin preparar, el paquete se deja quitar" dentro sh /repo/paquete/prerm remove
+exigir "renovar sin preparar no instala nada" paquete renovar
+exigir "en efecto, nada" test ! -e "${I}"
+reiniciar
+exigir "preparar desde el paquete" paquete preparar
+exigir "usa la Mesa que trae" grep -qx "del paquete" "${I}/mesa/libvulkan_panfrost.so"
+exigir "la copia instalada delega en el paquete" dentro /usr/local/lib/mali-g720/mali-g720 preparar
+exigir "quitar" paquete quitar
+exigir "y lo original sigue igual" test "$(suma)" == "${antes}"
 echo "BIEN"

@@ -5,6 +5,8 @@
 readonly NOMBRE="mali-g720"
 readonly BIBLIOTECA="/usr/local/lib/${NOMBRE}"
 readonly ESTADO="/var/lib/${NOMBRE}"
+# Donde el paquete de APT deja los guiones, el código del módulo y las bibliotecas de Mesa.
+readonly PAQUETE="/usr/lib/${NOMBRE}"
 readonly MESA="${BIBLIOTECA}/mesa"
 # Una Mesa nueva espera acá hasta el próximo arranque: cambiarla con programas abiertos mezclaría versiones.
 readonly MESA_EN_ESPERA="${BIBLIOTECA}/mesa.en-espera"
